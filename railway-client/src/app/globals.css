@@ -1,0 +1,208 @@
+@import "tailwindcss";
+
+@plugin "daisyui" {
+  themes: light --default;
+}
+
+/* ---------------------------------------------------------------
+   Design tokens (RailSathi — Bangladesh green / red, light theme).
+   Declared outside any @layer so they win over daisyUI's theme
+   base layer while Tailwind utilities keep cascading normally.
+   --------------------------------------------------------------- */
+:root {
+  /* spec tokens */
+  --primary: #006a4e;
+  --accent: #f42a41;
+  --bg: #f5f6f8;
+  --card: #ffffff;
+  --text: #1a1d21;
+  --muted: #6b7280;
+  --radius: 12px;
+
+  /* daisyUI palette → BD flag colours */
+  --color-base-100: #ffffff;
+  --color-base-200: #f5f6f8;
+  --color-base-300: #e5e7eb;
+  --color-base-content: #1a1d21;
+  --color-primary: #006a4e;
+  --color-primary-content: #ffffff;
+  --color-secondary: #f42a41;
+  --color-secondary-content: #ffffff;
+  --color-accent: #0f766e;
+  --color-accent-content: #ffffff;
+  --color-neutral: #111827;
+  --color-neutral-content: #ffffff;
+  --color-info: #1d4ed8;
+  --color-info-content: #ffffff;
+  --color-success: #15803d;
+  --color-success-content: #ffffff;
+  --color-warning: #b45309;
+  --color-warning-content: #ffffff;
+  --color-error: #b91c1c;
+  --color-error-content: #ffffff;
+
+  --radius-selector: 8px;
+  --radius-field: 8px;
+  --radius-box: 12px;
+}
+
+@theme {
+  /* system font stack only — no external font downloads */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+
+  /* readable signal colours for small text on white cards */
+  --color-signal-ok: #15803d;
+  --color-signal-warn: #b45309;
+  --color-signal-bad: #b91c1c;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--primary) 20%, transparent);
+  }
+
+  /* Visible focus everywhere (UI-UX §10) — 3 px primary-tinted ring. */
+  :focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--primary) 70%, transparent);
+    outline-offset: 2px;
+  }
+
+  /* Native disclosure marker is replaced by the Accordion chevron. */
+  summary::-webkit-details-marker {
+    display: none;
+  }
+}
+
+@layer components {
+  /* page wrapper — single column, collapses on mobile */
+  .shell {
+    @apply mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8;
+  }
+
+  /* card surface */
+  .panel {
+    background-color: var(--color-base-100);
+    border: 1px solid var(--color-base-300);
+    border-radius: var(--radius-box);
+    box-shadow: 0 1px 2px rgb(16 24 40 / 0.05);
+  }
+
+  .panel-pad {
+    padding: 1rem;
+  }
+
+  .panel-tight {
+    padding: 1.25rem;
+  }
+
+  .field-label {
+    @apply block mb-1 text-sm font-medium;
+    color: var(--text);
+  }
+
+  .input-box,
+  .select-box {
+    width: 100%;
+    padding: 0.55rem 0.75rem;
+    font-size: 0.9rem;
+    line-height: 1.25rem;
+    color: var(--text);
+    background-color: var(--color-base-100);
+    border: 1px solid var(--color-base-300);
+    border-radius: var(--radius-field);
+  }
+
+  .select-box {
+    appearance: auto;
+  }
+
+  .input-box:focus,
+  .select-box:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+  }
+
+  .input-box::placeholder {
+    color: var(--muted);
+  }
+
+  /* H2 / section titles — UI-UX §2.3: 20/26, weight 600, all breakpoints. */
+  .section-title {
+    @apply text-xl font-semibold leading-[26px] tracking-tight;
+  }
+
+  /* Vertical spacing between page sections.
+     Deliberately named `.vstack`, never `.stack`: daisyUI ships its own
+     `.stack` component (stacked cards) and injects it into the utilities
+     layer, which outranks this components-layer rule — it turned every page
+     into overlapping, semi-transparent bands with a collapsed height. */
+  .vstack {
+    @apply flex flex-col gap-4;
+  }
+
+  .row {
+    @apply flex flex-wrap items-center gap-3;
+  }
+
+  .table-wrap {
+    @apply overflow-x-auto rounded-xl border border-base-300 bg-base-100;
+  }
+
+  .hint {
+    @apply text-xs;
+    color: var(--muted);
+  }
+
+  .muted {
+    color: var(--muted);
+  }
+}
+
+/* ------------------------- motion preference ------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ------------------------- print (e-ticket) ------------------------- */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+  }
+
+  main.shell {
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .print-flat {
+    box-shadow: none !important;
+    border: 1px solid #d1d5db !important;
+    background: #ffffff !important;
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "railway-ticket",
+  "private": true,
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --prefix railway-server run dev",
+    "dev:client": "npm --prefix railway-client run dev",
+    "build": "npm --prefix railway-client run build",
+    "lint": "npm --prefix railway-client run lint",
+    "test": "npm --prefix railway-server test",
+    "seed:admin": "npm --prefix railway-server run seed:admin"
+  }
+}

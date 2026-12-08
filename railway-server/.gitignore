@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# environment — never commit .env
+.env
+.env.*
+!.env.example
+
+# logs
+*.log
+npm-debug.log*
+
+# misc
+.DS_Store
+
+# local dev database (npm run db)
+.data/

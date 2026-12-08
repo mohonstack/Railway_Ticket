@@ -1,0 +1,32 @@
+{
+  "name": "railway-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Express API foundation for the RailSathi railway ticket booking system (simulated data).",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "db": "node scripts/local-db.js",
+    "seed:admin": "node scripts/seed-admin.js",
+    "test": "node test/foundation.test.js && node test/search.test.js && node test/concurrency.test.js && node test/admin.test.js && node test/payments.test.js && node test/bookings.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.13.2"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^11.4.0"
+  },
+  "allowScripts": {
+    "mongodb-memory-server@11.4.0": true
+  }
+}

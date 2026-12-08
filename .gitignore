@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.next/
+out/
+.env
+.env.local
+.env*.local
+*.log
+.DS_Store
+*.tsbuildinfo
+# stray Windows artifact (output redirected to `nul`), not project content
+nul

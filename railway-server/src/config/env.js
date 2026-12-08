@@ -1,0 +1,171 @@
+/**
+ * Environment loading and validation — the single source of truth for config.
+ *
+ * Fails fast: every problem is reported at once, then the process exits with a
+ * non-zero code. Nothing else in the app should read `process.env` directly;
+ * import `{ env }` instead.
+ */
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+const DEFAULTS = {
+  NODE_ENV: 'development',
+  PORT: 4000,
+  CORS_ORIGIN: 'http://localhost:3000',
+  // Development-only fallbacks. Both become REQUIRED in production (§7).
+  JWT_SECRET: 'dev-only-insecure-jwt-secret-change-me',
+  PAYMENT_WEBHOOK_SECRET: 'dev-only-insecure-webhook-secret-change-me',
+  // Simulated payments only — AGENTS.md forbids real gateways.
+  PAYMENT_PROVIDER: 'mock-sandbox',
+  PAYMENT_MODE: 'sandbox',
+  PAYMENT_PENDING_TTL_MS: 15 * 60 * 1000, // matches the 15-minute seat hold
+};
+
+const VALID_NODE_ENVS = new Set(['development', 'test', 'production']);
+
+/**
+ * The only provider this project is allowed to talk to. Real gateways
+ * (bKash/Nagad/SSLCommerz) are excluded by AGENTS.md, and inventing their
+ * API would be dishonest — so the allowlist is deliberately closed.
+ */
+const VALID_PAYMENT_PROVIDERS = new Set(['mock-sandbox']);
+
+/** There are no live credentials anywhere in this project. */
+const VALID_PAYMENT_MODES = new Set(['sandbox']);
+
+/** True when `value` parses as an http(s) origin. */
+function parseOrigin(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function validate() {
+  const problems = [];
+
+  // --- NODE_ENV ---
+  const nodeEnv = process.env.NODE_ENV?.trim() || DEFAULTS.NODE_ENV;
+  const isProduction = nodeEnv === 'production';
+  if (!VALID_NODE_ENVS.has(nodeEnv)) {
+    problems.push(
+      `NODE_ENV must be one of ${[...VALID_NODE_ENVS].join(', ')} (received "${nodeEnv}").`,
+    );
+  }
+
+  // --- PORT ---
+  const rawPort = process.env.PORT?.trim();
+  let port = DEFAULTS.PORT;
+  if (rawPort) {
+    const parsed = Number(rawPort);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      problems.push(`PORT must be an integer between 1 and 65535 (received "${rawPort}").`);
+    } else {
+      port = parsed;
+    }
+  }
+
+  // --- MONGODB_URI (required) ---
+  const mongoUri = process.env.MONGODB_URI?.trim();
+  if (!mongoUri) {
+    problems.push('MONGODB_URI is required. Copy .env.example to .env and set it.');
+  } else if (!/^mongodb(\+srv)?:\/\/\S+$/.test(mongoUri)) {
+    problems.push('MONGODB_URI must start with mongodb:// or mongodb+srv://.');
+  }
+
+  // --- CORS_ORIGIN (explicit allowlist, never a wildcard) ---
+  const rawOrigins = process.env.CORS_ORIGIN?.trim() || DEFAULTS.CORS_ORIGIN;
+  const entries = rawOrigins
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  if (entries.length === 0) {
+    problems.push('CORS_ORIGIN must contain at least one origin.');
+  }
+
+  const corsOrigins = [];
+  for (const entry of entries) {
+    if (entry === '*') {
+      problems.push('CORS_ORIGIN must not use "*" — list explicit origins instead.');
+      continue;
+    }
+    const origin = parseOrigin(entry);
+    if (!origin) {
+      problems.push(`CORS_ORIGIN entry "${entry}" is not a valid http(s) origin.`);
+      continue;
+    }
+    if (!corsOrigins.includes(origin)) corsOrigins.push(origin);
+  }
+
+  // --- JWT_SECRET (required in production; dev fallback otherwise) ---
+  const rawJwtSecret = process.env.JWT_SECRET?.trim();
+  const jwtSecret = rawJwtSecret || DEFAULTS.JWT_SECRET;
+  if (isProduction && !rawJwtSecret) {
+    problems.push('JWT_SECRET is required in production. Set a long random value.');
+  } else if (rawJwtSecret && rawJwtSecret.length < 16) {
+    problems.push('JWT_SECRET must be at least 16 characters long.');
+  }
+
+  // --- PAYMENT_* (simulated gateway only — AGENTS.md) ---
+  const paymentProvider = process.env.PAYMENT_PROVIDER?.trim() || DEFAULTS.PAYMENT_PROVIDER;
+  if (!VALID_PAYMENT_PROVIDERS.has(paymentProvider)) {
+    problems.push(
+      `PAYMENT_PROVIDER must be one of ${[...VALID_PAYMENT_PROVIDERS].join(', ')} ` +
+        `(received "${paymentProvider}"). Real gateways are out of scope (AGENTS.md).`,
+    );
+  }
+
+  const paymentMode = (process.env.PAYMENT_MODE?.trim() || DEFAULTS.PAYMENT_MODE).toLowerCase();
+  if (!VALID_PAYMENT_MODES.has(paymentMode)) {
+    problems.push(
+      `PAYMENT_MODE must be one of ${[...VALID_PAYMENT_MODES].join(', ')} ` +
+        `(received "${paymentMode}"). This project has no live payment credentials.`,
+    );
+  }
+
+  const rawWebhookSecret = process.env.PAYMENT_WEBHOOK_SECRET?.trim();
+  const paymentWebhookSecret = rawWebhookSecret || DEFAULTS.PAYMENT_WEBHOOK_SECRET;
+  if (isProduction && !rawWebhookSecret) {
+    problems.push('PAYMENT_WEBHOOK_SECRET is required in production. Set a long random value.');
+  }
+
+  const rawPendingTtl = process.env.PAYMENT_PENDING_TTL_MS?.trim();
+  let paymentPendingTtlMs = DEFAULTS.PAYMENT_PENDING_TTL_MS;
+  if (rawPendingTtl) {
+    const parsed = Number(rawPendingTtl);
+    if (!Number.isInteger(parsed) || parsed < 1000) {
+      problems.push(
+        `PAYMENT_PENDING_TTL_MS must be an integer >= 1000 milliseconds (received "${rawPendingTtl}").`,
+      );
+    } else {
+      paymentPendingTtlMs = parsed;
+    }
+  }
+
+  if (problems.length > 0) {
+    console.error('\nInvalid environment configuration:\n');
+    for (const problem of problems) console.error(`  - ${problem}`);
+    console.error('\nSee railway-server/.env.example for the expected format.\n');
+    process.exit(1);
+  }
+
+  return Object.freeze({
+    nodeEnv,
+    isProduction: nodeEnv === 'production',
+    port,
+    mongoUri,
+    corsOrigins: Object.freeze(corsOrigins),
+    jwtSecret,
+    jwtExpiresIn: '7d',
+    paymentProvider,
+    paymentMode,
+    paymentWebhookSecret,
+    paymentPendingTtlMs,
+  });
+}
+
+export const env = validate();
