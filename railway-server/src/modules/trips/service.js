@@ -16,9 +16,11 @@
  * "trip cancellation forces seat release"). Every route in `routes.js`
  * sits behind `requireAdmin`.
  */
-import mongoose from 'mongoose';
-import { Booking, Route, SeatReservation, Train, Trip } from '../../models/index.js';
+import { collections } from '../../models/index.js';
+import { TRIP_STATUSES } from '../../models/trip.js';
 import { badRequest, conflict, notFound } from '../../utils/httpError.js';
+import { exists, insertDoc } from '../../utils/documents.js';
+import { toObjectId } from '../../utils/ids.js';
 import { withTransaction } from '../../utils/transaction.js';
 import {
   DATE_RE,
@@ -36,18 +38,15 @@ const DAY_NAMES = [
   'Friday',
   'Saturday',
 ];
-const TRIP_STATUSES = ['SCHEDULED', 'CANCELLED', 'COMPLETED'];
 const MAX_DELAY_MINUTES = 1440; // 24 h — beyond that re-create the run
 const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 500;
 const REASON_MAX = 200;
 
-function loadTripOr404(id) {
-  if (!mongoose.isValidObjectId(id)) throw badRequest('Trip id must be a valid id.');
-  return Trip.findById(id).then((trip) => {
-    if (!trip) throw notFound('Trip not found.');
-    return trip;
-  });
+async function loadTripOr404(id) {
+  const trip = await collections.trips.findOne({ _id: toObjectId(id, 'Trip id') });
+  if (!trip) throw notFound('Trip not found.');
+  return trip;
 }
 
 /** ISO string or null — the contract exposes instants as UTC ISO. */
@@ -62,20 +61,25 @@ function iso(value) {
  */
 async function present(trips) {
   const list = Array.isArray(trips) ? trips : [trips];
-  const trainIds = [...new Set(list.map((t) => String(t.trainId)))];
-  const routeIds = [...new Set(list.map((t) => String(t.routeId)))];
+  // Joined ids are hex strings — cast them or the driver matches nothing.
+  const trainIds = [...new Set(list.map((t) => String(t.trainId)))].map((id) => toObjectId(id, 'Train id'));
+  const routeIds = [...new Set(list.map((t) => String(t.routeId)))].map((id) => toObjectId(id, 'Route id'));
 
   const [trains, routes, counts] = await Promise.all([
-    Train.find({ _id: { $in: trainIds } })
-      .select('number name')
-      .lean(),
-    Route.find({ _id: { $in: routeIds } })
-      .select('code name originDepartureTime')
-      .lean(),
-    Booking.aggregate([
-      { $match: { tripId: { $in: list.map((t) => t._id) } } },
-      { $group: { _id: '$tripId', n: { $sum: 1 } } },
-    ]),
+    collections.trains.find(
+      { _id: { $in: trainIds } },
+      { projection: { number: 1, name: 1 } },
+    ).toArray(),
+    collections.routes.find(
+      { _id: { $in: routeIds } },
+      { projection: { code: 1, name: 1, originDepartureTime: 1 } },
+    ).toArray(),
+    collections.bookings
+      .aggregate([
+        { $match: { tripId: { $in: list.map((t) => t._id) } } },
+        { $group: { _id: '$tripId', n: { $sum: 1 } } },
+      ])
+      .toArray(),
   ]);
 
   const trainById = new Map(trains.map((t) => [String(t._id), t]));
@@ -139,16 +143,18 @@ export async function listTrips(query = {}) {
     filter.status = status;
   }
   if (train !== undefined && train !== '') {
-    const found = await Train.findOne({ number: String(train).trim().toUpperCase() })
-      .select('_id')
-      .lean();
+    const found = await collections.trains.findOne(
+      { number: String(train).trim().toUpperCase() },
+      { projection: { _id: 1 } },
+    );
     if (!found) throw notFound(`No train runs under "${train}".`);
     filter.trainId = found._id;
   }
   if (routeCode !== undefined && routeCode !== '') {
-    const found = await Route.findOne({ code: String(routeCode).trim().toUpperCase() })
-      .select('_id')
-      .lean();
+    const found = await collections.routes.findOne(
+      { code: String(routeCode).trim().toUpperCase() },
+      { projection: { _id: 1 } },
+    );
     if (!found) throw notFound(`No route with code "${routeCode}".`);
     filter.routeId = found._id;
   }
@@ -157,10 +163,11 @@ export async function listTrips(query = {}) {
     throw badRequest(`limit must be an integer between 1 and ${MAX_LIST_LIMIT}.`);
   }
 
-  const trips = await Trip.find(filter)
+  const trips = await collections.trips
+    .find(filter)
     .sort({ serviceDate: 1, originDepartureAt: 1 })
     .limit(rawLimit)
-    .lean();
+    .toArray();
 
   return { trips: await present(trips) };
 }
@@ -183,8 +190,8 @@ export async function createTrip(body = {}) {
   }
 
   const [train, route] = await Promise.all([
-    Train.findOne({ number: trainNumber }),
-    Route.findOne({ code: routeCode }),
+    collections.trains.findOne({ number: trainNumber }),
+    collections.routes.findOne({ code: routeCode }),
   ]);
   if (!train) throw notFound(`No train runs under "${trainNumber}".`);
   if (!route) throw notFound(`No route with code "${routeCode}".`);
@@ -206,11 +213,15 @@ export async function createTrip(body = {}) {
     );
   }
 
-  const duplicate = await Trip.exists({ routeId: route._id, serviceDate, trainId: train._id });
+  const duplicate = await exists(collections.trips, {
+    routeId: route._id,
+    serviceDate,
+    trainId: train._id,
+  });
   if (duplicate) {
     throw conflict(`Train ${trainNumber} already runs route ${routeCode} on ${serviceDate}.`);
   }
-  const clash = await Trip.exists({ trainId: train._id, serviceDate });
+  const clash = await exists(collections.trips, { trainId: train._id, serviceDate });
   if (clash) {
     throw conflict(
       `Train ${trainNumber} already runs a different route on ${serviceDate} — one route per train per day.`,
@@ -232,12 +243,15 @@ export async function createTrip(body = {}) {
 
   let trip;
   try {
-    trip = await Trip.create({
+    trip = await insertDoc(collections.trips, {
       routeId: route._id,
       trainId: train._id,
       serviceDate,
       originDepartureAt,
+      status: 'SCHEDULED',
+      delayMinutes: 0,
       stops,
+      cancelledReason: null,
     });
   } catch (err) {
     // Unique index { routeId, serviceDate, trainId } is the backstop for
@@ -257,7 +271,7 @@ export async function createTrip(body = {}) {
  */
 export async function updateTrip(rawId, body = {}) {
   const id = String(rawId ?? '');
-  if (!mongoose.isValidObjectId(id)) throw badRequest('Trip id must be a valid id.');
+  const tripId = toObjectId(id, 'Trip id');
 
   const keys = Object.keys(body);
   if (keys.length === 0 || !('delayMinutes' in body)) {
@@ -279,12 +293,15 @@ export async function updateTrip(rawId, body = {}) {
     throw badRequest(`Only scheduled trips can be delayed (this one is ${trip.status}).`);
   }
 
-  const flipped = await Trip.updateOne({ _id: trip._id, status: 'SCHEDULED' }, { $set: { delayMinutes: minutes } });
+  const flipped = await collections.trips.updateOne(
+    { _id: trip._id, status: 'SCHEDULED' },
+    { $set: { delayMinutes: minutes, updatedAt: new Date() } },
+  );
   if (flipped.matchedCount === 0) {
     throw conflict('Trip changed state concurrently — retry.');
   }
 
-  return present(await Trip.findById(id));
+  return present(await collections.trips.findOne({ _id: tripId }));
 }
 
 /**
@@ -308,23 +325,23 @@ export async function cancelTrip(rawId, body = {}) {
       : null;
 
   const released = await withTransaction(async (session) => {
-    const flipped = await Trip.updateOne(
+    const flipped = await collections.trips.updateOne(
       { _id: trip._id, status: 'SCHEDULED' },
-      { $set: { status: 'CANCELLED', cancelledReason: reason } },
+      { $set: { status: 'CANCELLED', cancelledReason: reason, updatedAt: new Date() } },
       { session },
     );
     if (flipped.matchedCount === 0) {
       throw conflict('Trip changed state concurrently — retry.');
     }
-    const res = await SeatReservation.updateMany(
+    const res = await collections.seatReservations.updateMany(
       { tripId: trip._id, active: true },
-      { $set: { status: 'RELEASED', active: false, expiresAt: null } },
+      { $set: { status: 'RELEASED', active: false, expiresAt: null, updatedAt: new Date() } },
       { session },
     );
     return res.modifiedCount;
   });
 
-  return { trip: await present(await Trip.findById(id)), released };
+  return { trip: await present(await collections.trips.findOne({ _id: trip._id })), released };
 }
 
 /**
@@ -335,16 +352,16 @@ export async function deleteTrip(rawId) {
   const id = String(rawId ?? '');
   const trip = await loadTripOr404(id);
 
-  const booking = await Booking.exists({ tripId: trip._id });
+  const booking = await exists(collections.bookings, { tripId: trip._id });
   if (booking) {
     throw conflict('This trip has bookings — cancel it instead of deleting it.');
   }
 
   await withTransaction(async (session) => {
-    await Trip.deleteOne({ _id: trip._id }, { session });
-    await SeatReservation.updateMany(
+    await collections.trips.deleteOne({ _id: trip._id }, { session });
+    await collections.seatReservations.updateMany(
       { tripId: trip._id, active: true },
-      { $set: { status: 'RELEASED', active: false, expiresAt: null } },
+      { $set: { status: 'RELEASED', active: false, expiresAt: null, updatedAt: new Date() } },
       { session },
     );
   });

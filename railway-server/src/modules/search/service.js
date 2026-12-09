@@ -7,11 +7,7 @@
  * { serviceDate: 1, "stops.stationCode": 1 } — and stop order, departure
  * time, and active train/route are verified in the application.
  */
-import { Station } from '../stations/model.js';
-import { Train } from '../trains/model.js';
-import { Route } from '../routes/model.js';
-import { Trip } from '../trips/model.js';
-import { Coach } from '../coaches/model.js';
+import { collections } from '../../models/index.js';
 import { CLASS_NAMES, fareFor } from '../../utils/fare.js';
 import {
   DATE_RE,
@@ -113,7 +109,9 @@ export async function searchTrains(query = {}) {
   if (!STATION_CODE_RE.test(from)) throw badRequest(`Invalid station code: ${from}`);
   if (!STATION_CODE_RE.test(to)) throw badRequest(`Invalid station code: ${to}`);
 
-  const stations = await Station.find({ code: { $in: [from, to] }, active: true }).lean();
+  const stations = await collections.stations
+    .find({ code: { $in: [from, to] }, active: true })
+    .toArray();
   const fromStation = stations.find((s) => s.code === from);
   const toStation = stations.find((s) => s.code === to);
   if (!fromStation) throw badRequest(`Station not found: ${from}`);
@@ -127,11 +125,13 @@ export async function searchTrains(query = {}) {
   };
 
   // Index-assisted candidates; status is a cheap post-filter.
-  const candidates = await Trip.find({
-    serviceDate: date,
-    status: 'SCHEDULED',
-    'stops.stationCode': { $all: [from, to] },
-  }).lean();
+  const candidates = await collections.trips
+    .find({
+      serviceDate: date,
+      status: 'SCHEDULED',
+      'stops.stationCode': { $all: [from, to] },
+    })
+    .toArray();
 
   const matched = [];
   for (const trip of candidates) {
@@ -150,9 +150,9 @@ export async function searchTrains(query = {}) {
   const routeIds = [...new Set(matched.map(({ trip }) => trip.routeId))];
 
   const [trains, routes, coaches] = await Promise.all([
-    Train.find({ _id: { $in: trainIds }, active: true }).lean(),
-    Route.find({ _id: { $in: routeIds }, active: true }).lean(),
-    Coach.find({ trainId: { $in: trainIds } }).sort({ sortOrder: 1 }).lean(),
+    collections.trains.find({ _id: { $in: trainIds }, active: true }).toArray(),
+    collections.routes.find({ _id: { $in: routeIds }, active: true }).toArray(),
+    collections.coaches.find({ trainId: { $in: trainIds } }).sort({ sortOrder: 1 }).toArray(),
   ]);
 
   const trainById = new Map(trains.map((t) => [String(t._id), t]));

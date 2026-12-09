@@ -17,15 +17,17 @@
  *     (ARCHITECTURE §6), so the UI can offer a retry;
  *   • no card data is accepted anywhere — only `bkash_test` / `card_test`.
  */
-import { Payment } from '../../models/index.js';
+import { collections } from '../../models/index.js';
+import { PAYMENT_METHODS as ACCEPTED_METHODS } from '../../models/payment.js';
 import { env } from '../../config/env.js';
+import { insertDoc } from '../../utils/documents.js';
 import { badRequest, notFound, conflict, unauthorized } from '../../utils/httpError.js';
 import { withTransaction } from '../../utils/transaction.js';
 import * as bookings from '../bookings/index.js';
 import { getPaymentProvider } from './provider/index.js';
 
 /** The only accepted method tokens (AGENTS.md — no real instruments). */
-export const PAYMENT_METHODS = Object.freeze(['bkash_test', 'card_test']);
+export const PAYMENT_METHODS = Object.freeze([...ACCEPTED_METHODS]);
 
 /** Sandbox-only outcome triggers; `success` is the default. */
 export const SIMULATIONS = Object.freeze(['success', 'failure', 'pending']);
@@ -50,22 +52,30 @@ function normaliseKey(key) {
 
 /** One payment per booking — created lazily, enforced by a unique index. */
 async function ensurePayment(booking, { method, idempotencyKey }) {
-  const existing = await Payment.findOne({ bookingId: booking._id });
+  const existing = await collections.payments.findOne({ bookingId: booking._id });
   if (existing) return existing;
 
   try {
-    return await Payment.create({
+    return await insertDoc(collections.payments, {
       bookingId: booking._id,
       amount: booking.totalFare,
       currency: booking.currency || 'BDT',
       method,
       status: PENDING,
+      transactionId: null,
+      providerRef: null,
+      attempts: [],
+      refundAmount: 0,
+      refundedAt: null,
+      paidAt: null,
+      expiresAt: null,
       idempotencyKey,
+      lastError: null,
     });
   } catch (err) {
     if (err?.code !== 11000) throw err;
     // Two concurrent first payments, or the key belongs to another booking.
-    const raced = await Payment.findOne({ bookingId: booking._id });
+    const raced = await collections.payments.findOne({ bookingId: booking._id });
     if (raced) return raced;
     throw conflict('That Idempotency-Key has already been used for a different booking.');
   }
@@ -75,9 +85,9 @@ async function ensurePayment(booking, { method, idempotencyKey }) {
 async function rememberIdempotencyKey(payment, idempotencyKey) {
   if (!idempotencyKey || payment.idempotencyKey === idempotencyKey) return payment;
   try {
-    return await Payment.findOneAndUpdate(
+    return await collections.payments.findOneAndUpdate(
       { _id: payment._id },
-      { $set: { idempotencyKey } },
+      { $set: { idempotencyKey, updatedAt: new Date() } },
       { returnDocument: 'after' },
     );
   } catch (err) {
@@ -96,10 +106,10 @@ const attempt = (payment, status, { transactionId = null, error = null, at = new
 
 /** A PENDING attempt past its deadline becomes a FAILED timeout. */
 async function recordTimeout(payment) {
-  return Payment.findOneAndUpdate(
+  return collections.payments.findOneAndUpdate(
     { _id: payment._id, status: PENDING },
     {
-      $set: { status: FAILED, lastError: 'payment timeout', expiresAt: null },
+      $set: { status: FAILED, lastError: 'payment timeout', expiresAt: null, updatedAt: new Date() },
       $push: { attempts: attempt(payment, FAILED, { error: 'payment timeout' }) },
     },
     { returnDocument: 'after' },
@@ -118,7 +128,7 @@ async function settlePayment({ payment, booking, result, actor }) {
   const transactionId = result.transactionId ?? payment.transactionId ?? null;
 
   const outcome = await withTransaction(async (session) => {
-    const paid = await Payment.findOneAndUpdate(
+    const paid = await collections.payments.findOneAndUpdate(
       { _id: payment._id, status: { $in: [PENDING, FAILED] } },
       {
         $set: {
@@ -128,6 +138,7 @@ async function settlePayment({ payment, booking, result, actor }) {
           paidAt: new Date(),
           expiresAt: null,
           lastError: null,
+          updatedAt: new Date(),
         },
         $push: { attempts: attempt(payment, 'PAID', { transactionId }) },
       },
@@ -146,7 +157,7 @@ async function settlePayment({ payment, booking, result, actor }) {
   });
 
   if (outcome.duplicate) {
-    const fresh = await Payment.findById(payment._id);
+    const fresh = await collections.payments.findOne({ _id: payment._id });
     const freshBooking = await bookings.loadById(booking._id);
     return { outcome: fresh.status, payment: fresh, booking: freshBooking, duplicate: true };
   }
@@ -158,7 +169,7 @@ async function settlePayment({ payment, booking, result, actor }) {
 /** Simulated decline: record it, leave the booking PENDING_PAYMENT (§5). */
 async function recordFailure({ payment, booking, result }) {
   const error = result.error || 'payment failed';
-  const updated = await Payment.findOneAndUpdate(
+  const updated = await collections.payments.findOneAndUpdate(
     { _id: payment._id, status: { $in: [PENDING, FAILED] } },
     {
       $set: {
@@ -167,6 +178,7 @@ async function recordFailure({ payment, booking, result }) {
         expiresAt: null,
         providerRef: result.providerRef ?? payment.providerRef,
         transactionId: result.transactionId ?? payment.transactionId ?? null,
+        updatedAt: new Date(),
       },
       $push: { attempts: attempt(payment, FAILED, { transactionId: result.transactionId, error }) },
     },
@@ -174,7 +186,7 @@ async function recordFailure({ payment, booking, result }) {
   );
 
   if (!updated) {
-    const fresh = await Payment.findById(payment._id);
+    const fresh = await collections.payments.findOne({ _id: payment._id });
     return { outcome: fresh.status, payment: fresh, booking, duplicate: SETTLED.has(fresh.status) };
   }
   // Booking deliberately untouched → seats stay held, retry allowed.
@@ -185,7 +197,7 @@ async function recordFailure({ payment, booking, result }) {
 async function recordPending({ payment, booking, result }) {
   const expiresAt =
     result.expiresAt ?? new Date(Date.now() + env.paymentPendingTtlMs);
-  const updated = await Payment.findOneAndUpdate(
+  const updated = await collections.payments.findOneAndUpdate(
     { _id: payment._id, status: { $in: [PENDING, FAILED] } },
     {
       $set: {
@@ -193,6 +205,7 @@ async function recordPending({ payment, booking, result }) {
         providerRef: result.providerRef ?? payment.providerRef,
         expiresAt,
         lastError: null,
+        updatedAt: new Date(),
       },
       $push: { attempts: attempt(payment, PENDING) },
     },
@@ -200,7 +213,7 @@ async function recordPending({ payment, booking, result }) {
   );
 
   if (!updated) {
-    const fresh = await Payment.findById(payment._id);
+    const fresh = await collections.payments.findOne({ _id: payment._id });
     return { outcome: fresh.status, payment: fresh, booking, duplicate: SETTLED.has(fresh.status) };
   }
   return { outcome: PENDING, payment: updated, booking };
@@ -233,7 +246,7 @@ export async function initiatePayment({ pnr, actor, method, simulation, idempote
 
   // Ownership first — a stranger can never learn a booking's payment state.
   const owned = await bookings.getOwnedBooking(pnr, actor);
-  const existing = await Payment.findOne({ bookingId: owned._id });
+  const existing = await collections.payments.findOne({ bookingId: owned._id });
 
   // Idempotent replay (requirement 5): the booking is already paid AND this
   // is provably the same request — hand the result straight back and open no
@@ -277,7 +290,7 @@ export async function initiatePayment({ pnr, actor, method, simulation, idempote
   if (payment.status === PENDING && isTimedOut(payment)) {
     const timedOut = await recordTimeout(payment);
     if (!timedOut) {
-      const fresh = await Payment.findById(payment._id);
+      const fresh = await collections.payments.findOne({ _id: payment._id });
       if (SETTLED.has(fresh.status)) {
         return { outcome: fresh.status, payment: fresh, booking, alreadySettled: true };
       }
@@ -291,9 +304,9 @@ export async function initiatePayment({ pnr, actor, method, simulation, idempote
   // from `card_test` to `bkash_test` (DATABASE §3.9 example). In-flight and
   // settled payments keep the method their own attempt was made with.
   if (payment.method !== method) {
-    const remethoded = await Payment.findOneAndUpdate(
+    const remethoded = await collections.payments.findOneAndUpdate(
       { _id: payment._id, status: { $in: [PENDING, FAILED] } },
-      { $set: { method } },
+      { $set: { method, updatedAt: new Date() } },
       { returnDocument: 'after' },
     );
     if (remethoded) payment = remethoded;
@@ -319,7 +332,7 @@ export async function initiatePayment({ pnr, actor, method, simulation, idempote
  */
 export async function getPaymentForBooking({ pnr, actor } = {}) {
   const booking = await bookings.getOwnedBooking(pnr, actor);
-  const payment = await Payment.findOne({ bookingId: booking._id });
+  const payment = await collections.payments.findOne({ bookingId: booking._id });
   if (!payment) throw notFound('No payment has been started for this booking.');
 
   if (SETTLED.has(payment.status)) {
@@ -337,7 +350,7 @@ export async function getPaymentForBooking({ pnr, actor } = {}) {
   if (isTimedOut(payment)) {
     const timedOut = await recordTimeout(payment);
     if (timedOut) return { outcome: FAILED, payment: timedOut, booking };
-    const fresh = await Payment.findById(payment._id);
+    const fresh = await collections.payments.findOne({ _id: payment._id });
     return { outcome: fresh.status, payment: fresh, booking, duplicate: SETTLED.has(fresh.status) };
   }
 
@@ -377,7 +390,7 @@ export async function handleWebhook({ rawBody, signature } = {}) {
     throw badRequest('Webhook is missing data.providerRef.');
   }
 
-  const payment = await Payment.findOne({ providerRef });
+  const payment = await collections.payments.findOne({ providerRef });
   if (!payment) throw notFound('No payment matches that provider reference.');
   if (SETTLED.has(payment.status)) {
     const booking = await bookings.loadById(payment.bookingId);
@@ -403,7 +416,7 @@ export async function handleWebhook({ rawBody, signature } = {}) {
     if (booking.status !== 'BOOKED') {
       throw conflict(`This booking is ${booking.status} and cannot be settled.`);
     }
-    const fresh = await Payment.findById(payment._id);
+    const fresh = await collections.payments.findOne({ _id: payment._id });
     return { outcome: fresh.status, payment: fresh, booking, duplicate: true };
   }
 
@@ -417,10 +430,10 @@ export async function handleWebhook({ rawBody, signature } = {}) {
  * attempt retryable.
  */
 export async function expireStalePayments({ now = new Date() } = {}) {
-  const stale = await Payment.find({
+  const stale = await collections.payments.find({
     status: PENDING,
     expiresAt: { $ne: null, $lte: now },
-  });
+  }).toArray();
 
   let expired = 0;
   for (const payment of stale) {

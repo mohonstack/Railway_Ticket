@@ -12,8 +12,8 @@
  *  - Validation mirrors the admin form (railway-client admin/stations):
  *    code 2–10 letters/digits, name/city required.
  */
-import { Booking, Route, Trip } from '../../models/index.js';
-import { Station } from './model.js';
+import { collections } from '../../models/index.js';
+import { exists, insertDoc, setPatch } from '../../utils/documents.js';
 import { badRequest, conflict, notFound } from '../../utils/httpError.js';
 
 const CODE_RE = /^[A-Z0-9]{2,10}$/;
@@ -51,7 +51,7 @@ export async function createStation(body = {}) {
   const { name, city } = validateNameCity(body);
 
   try {
-    const station = await Station.create({ code, name, city, active: true });
+    const station = await insertDoc(collections.stations, { code, name, city, active: true });
     return publicStation(station);
   } catch (err) {
     if (err?.code === 11000) throw conflict(`Station ${code} already exists.`);
@@ -69,13 +69,11 @@ export async function updateStation(rawCode, body = {}) {
   }
   const { name, city } = validateNameCity(body);
 
-  const station = await Station.findOne({ code });
+  const station = await collections.stations.findOne({ code });
   if (!station) throw notFound(`Station ${code} not found.`);
 
-  station.name = name;
-  station.city = city;
-  await station.save();
-  return publicStation(station);
+  await collections.stations.updateOne({ _id: station._id }, { $set: setPatch({ name, city }) });
+  return publicStation({ ...station, name, city });
 }
 
 /**
@@ -85,13 +83,13 @@ export async function updateStation(rawCode, body = {}) {
 export async function deleteStation(rawCode) {
   const code = normalizeCode(rawCode);
 
-  const station = await Station.findOne({ code });
+  const station = await collections.stations.findOne({ code });
   if (!station) throw notFound(`Station ${code} not found.`);
 
   const [routeHit, tripHit, bookingHit] = await Promise.all([
-    Route.exists({ 'stops.stationCode': code }),
-    Trip.exists({ 'stops.stationCode': code }),
-    Booking.exists({ $or: [{ boardStationCode: code }, { alightStationCode: code }] }),
+    exists(collections.routes, { 'stops.stationCode': code }),
+    exists(collections.trips, { 'stops.stationCode': code }),
+    exists(collections.bookings, { $or: [{ boardStationCode: code }, { alightStationCode: code }] }),
   ]);
   if (routeHit || tripHit || bookingHit) {
     throw conflict(
@@ -99,6 +97,6 @@ export async function deleteStation(rawCode) {
     );
   }
 
-  await Station.deleteOne({ _id: station._id });
+  await collections.stations.deleteOne({ _id: station._id });
   return { code };
 }

@@ -6,16 +6,12 @@
  * reservations). Each opens its own session; a nested call passes the outer
  * session down instead of opening a second one, so everything commits or
  * aborts as a single unit.
+ *
+ * Requires a replica set (the driver only supports sessions against one) —
+ * `scripts/local-db.js` starts one, and the test suites boot an in-memory
+ * replica set for the same reason.
  */
-import mongoose from 'mongoose';
-
-async function startSession() {
-  if (typeof mongoose.startSession === 'function') return mongoose.startSession();
-  const conn = mongoose.connection;
-  if (typeof conn?.startSession === 'function') return conn.startSession();
-  if (conn?.db?.client?.startSession) return conn.db.client.startSession();
-  throw new Error('No MongoDB connection available for transactions.');
-}
+import { getClient } from '../config/db.js';
 
 /**
  * Run `fn(session)` inside a transaction. Uses the driver's
@@ -26,7 +22,7 @@ async function startSession() {
  * ends the session.
  */
 export async function withTransaction(fn) {
-  const session = await startSession();
+  const session = await getClient().startSession();
   try {
     return await session.withTransaction(() => fn(session));
   } finally {

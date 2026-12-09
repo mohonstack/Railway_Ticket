@@ -14,16 +14,10 @@
  */
 import './helpers/env.js';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 import http from 'node:http';
 
-import { Train } from '../src/models/train.js';
-import { Coach } from '../src/models/coach.js';
-import { Seat } from '../src/models/seat.js';
-import { Trip } from '../src/models/trip.js';
-import { Booking } from '../src/models/booking.js';
-import { Payment } from '../src/models/payment.js';
-import { SeatReservation } from '../src/models/seatReservation.js';
+import { connectTestDatabase, disconnectTestDatabase, collections } from './helpers/db.js';
+import { insertDoc, insertDocs, setPatch, newId } from '../src/utils/documents.js';
 
 import { createApp } from '../src/app.js';
 import { signAuthToken } from '../src/middleware/auth.js';
@@ -111,15 +105,16 @@ function stopsFor(departureMs) {
 }
 
 async function makeTrain(number, name, coachCode, seatNumbers) {
-  const train = await Train.create({ number, name, type: 'Express', active: true });
-  const coach = await Coach.create({
+  const train = await insertDoc(collections.trains, { number, name, type: 'Express', active: true });
+  const coach = await insertDoc(collections.coaches, {
     trainId: train._id,
     coachCode,
     classCode: 'SHOVAN',
     seatCount: seatNumbers.length,
     sortOrder: 0,
   });
-  await Seat.insertMany(
+  await insertDocs(
+    collections.seats,
     seatNumbers.map((n, i) => ({
       coachId: coach._id,
       seatNumber: n,
@@ -131,8 +126,8 @@ async function makeTrain(number, name, coachCode, seatNumbers) {
 }
 
 async function makeTrip(train, departureMs, status = 'SCHEDULED') {
-  return Trip.create({
-    routeId: new mongoose.Types.ObjectId(),
+  return insertDoc(collections.trips, {
+    routeId: newId(),
     trainId: train._id,
     serviceDate: dhakaDate(departureMs),
     originDepartureAt: new Date(departureMs),
@@ -216,15 +211,18 @@ async function setup() {
  */
 let seedCount = 0;
 async function seedBooking(trip, train, { status = 'BOOKED', expiresAt = null, hold = 'CONFIRMED' } = {}) {
-  const coach = await Coach.findOne({ trainId: train._id }).lean();
-  const seats = await Seat.find({ coachId: coach._id }).sort({ sortOrder: 1 }).lean();
-  const used = await SeatReservation.find({ tripId: trip._id, active: true }).select('seatId').lean();
+  const coach = await collections.coaches.findOne({ trainId: train._id });
+  const seats = await collections.seats.find({ coachId: coach._id }, { sort: { sortOrder: 1 } }).toArray();
+  const used = await collections.seatReservations.find(
+    { tripId: trip._id, active: true },
+    { projection: { seatId: 1 } },
+  ).toArray();
   const usedIds = new Set(used.map((r) => String(r.seatId)));
   const seat = seats.find((s) => !usedIds.has(String(s._id)));
   if (!seat) throw new Error('seedBooking: no free seat left on this trip');
 
   seedCount += 1;
-  const booking = await Booking.create({
+  const booking = await insertDoc(collections.bookings, {
     pnr: `RTB-SEED${seedCount}`,
     tripId: trip._id,
     routeId: trip.routeId,
@@ -245,7 +243,7 @@ async function seedBooking(trip, train, { status = 'BOOKED', expiresAt = null, h
   });
 
   if (hold) {
-    await SeatReservation.create({
+    await insertDoc(collections.seatReservations, {
       tripId: trip._id,
       seatId: seat._id,
       coachId: coach._id,
@@ -275,11 +273,11 @@ async function makeBookedPnr(trainNumber, date) {
   const res = await api('POST', '/bookings', { body: mkBody({ trainNumber, date, passengers: PAX_2 }) });
   if (res.status !== 201) throw new Error(`makeBookedPnr failed: ${res.status} ${JSON.stringify(res.data)}`);
   const pnr = res.data.booking.pnr;
-  await Booking.updateOne({ pnr }, { $set: { status: 'BOOKED', expiresAt: null } });
-  const doc = await Booking.findOne({ pnr }).lean();
-  await SeatReservation.updateMany(
+  await collections.bookings.updateOne({ pnr }, { $set: setPatch({ status: 'BOOKED', expiresAt: null }) });
+  const doc = await collections.bookings.findOne({ pnr });
+  await collections.seatReservations.updateMany(
     { bookingId: doc._id },
-    { $set: { status: 'CONFIRMED', expiresAt: null } },
+    { $set: setPatch({ status: 'CONFIRMED', expiresAt: null }) },
   );
   return pnr;
 }
@@ -339,10 +337,10 @@ async function testCreateAndServerSideFare() {
   check('2 × 545 = 1090', b2.totalFare === 1090, String(b2.totalFare));
   check('every booking gets a fresh PNR', b2.pnr && b2.pnr !== b1.pnr, `${b1.pnr} vs ${b2.pnr}`);
 
-  const doc2 = await Booking.findOne({ pnr: b2.pnr }).lean();
+  const doc2 = await collections.bookings.findOne({ pnr: b2.pnr });
   check('DB stores the guest phone, no userId', doc2?.phone === PHONE && doc2?.userId == null, JSON.stringify({ phone: doc2?.phone, userId: doc2?.userId }));
   check('DB fare matches the response', doc2?.totalFare === 1090 && doc2?.farePerPassenger === 545, String(doc2?.totalFare));
-  const rows2 = await SeatReservation.find({ bookingId: doc2._id }).lean();
+  const rows2 = await collections.seatReservations.find({ bookingId: doc2._id }).toArray();
   check('2 HELD reservations landed together', rows2.length === 2 && rows2.every((r) => r.status === 'HELD' && r.active), JSON.stringify(rows2.map((r) => r.status)));
   check(
     'passengerIndex 0..1, full-journey segments',
@@ -356,7 +354,7 @@ async function testCreateAndServerSideFare() {
     JSON.stringify(doc2.passengers.map((p) => p.seatNumber)),
   );
 
-  const userId = new mongoose.Types.ObjectId();
+  const userId = newId();
   const res3 = await api('POST', '/bookings', {
     body: mkBody({ date }),
     token: signAuthToken({ userId: String(userId), role: 'user' }),
@@ -364,7 +362,7 @@ async function testCreateAndServerSideFare() {
   check('signed-in create → 201', res3.status === 201, JSON.stringify(res3.data));
   made.tokenPnr = res3.data?.booking?.pnr;
   made.tokenUserId = String(userId);
-  const doc3 = await Booking.findOne({ pnr: made.tokenPnr }).lean();
+  const doc3 = await collections.bookings.findOne({ pnr: made.tokenPnr });
   check('token subject is attached as userId', String(doc3?.userId) === made.tokenUserId, String(doc3?.userId));
 
   const noPhone = await api('POST', '/bookings', {
@@ -463,21 +461,21 @@ async function testValidationMatrix() {
     ['inside the 2-hour cutoff → 400', mkBody({ trainNumber: '707', date: dhakaDate(DEP.lastCall) }), 400],
   ];
 
-  const bookingsBefore = await Booking.countDocuments();
-  const reservationsBefore = await SeatReservation.countDocuments();
+  const bookingsBefore = await collections.bookings.countDocuments();
+  const reservationsBefore = await collections.seatReservations.countDocuments();
   for (const [name, body, expected] of cases) {
     const res = await api('POST', '/bookings', { body });
     check(`${name} → ${expected}`, res.status === expected, `got ${res.status}: ${JSON.stringify(res.data)}`);
   }
   check(
     'no booking was written by any invalid request',
-    (await Booking.countDocuments()) === bookingsBefore,
-    `before ${bookingsBefore}, after ${await Booking.countDocuments()}`,
+    (await collections.bookings.countDocuments()) === bookingsBefore,
+    `before ${bookingsBefore}, after ${await collections.bookings.countDocuments()}`,
   );
   check(
     'no reservation was written by any invalid request',
-    (await SeatReservation.countDocuments()) === reservationsBefore,
-    `before ${reservationsBefore}, after ${await SeatReservation.countDocuments()}`,
+    (await collections.seatReservations.countDocuments()) === reservationsBefore,
+    `before ${reservationsBefore}, after ${await collections.seatReservations.countDocuments()}`,
   );
 }
 
@@ -498,10 +496,11 @@ async function testConflicts() {
 
   // Stale HELD rows (sweep not yet run) must never block a fresh booking:
   // the sweep at create-time reclaims them (DATABASE §6.1/§6.3).
-  const staleBookingId = new mongoose.Types.ObjectId();
-  const staleCoach = await Coach.findOne({ trainId: trainStale._id }).lean();
-  const staleSeats = await Seat.find({ coachId: staleCoach._id }).sort({ sortOrder: 1 }).lean();
-  await SeatReservation.insertMany(
+  const staleBookingId = newId();
+  const staleCoach = await collections.coaches.findOne({ trainId: trainStale._id });
+  const staleSeats = await collections.seats.find({ coachId: staleCoach._id }, { sort: { sortOrder: 1 } }).toArray();
+  await insertDocs(
+    collections.seatReservations,
     staleSeats.map((s, i) => ({
       tripId: tripStale._id,
       seatId: s._id,
@@ -523,7 +522,7 @@ async function testConflicts() {
 
   const reclaimed = await api('POST', '/bookings', { body: mkBody({ date: dhakaDate(DEP.stale) }) });
   check('stale holds do not block a fresh booking → 201', reclaimed.status === 201, JSON.stringify(reclaimed.data));
-  const staleRows = await SeatReservation.find({ bookingId: staleBookingId }).lean();
+  const staleRows = await collections.seatReservations.find({ bookingId: staleBookingId }).toArray();
   check(
     'all 6 stale rows were reclaimed to EXPIRED',
     staleRows.length === 6 && staleRows.every((r) => r.status === 'EXPIRED' && !r.active),
@@ -539,8 +538,8 @@ async function testConflicts() {
   ]);
   const statuses = [r1.status, r2.status].sort((a, b) => a - b);
   check('double-submit on the last seat → exactly one 201', statuses[0] === 201 && statuses[1] === 409, statuses.join(','));
-  check('race left exactly one booking', (await Booking.countDocuments({ tripId: tripRace._id })) === 1, String(await Booking.countDocuments({ tripId: tripRace._id })));
-  check('race left exactly one active reservation', (await SeatReservation.countDocuments({ tripId: tripRace._id, active: true })) === 1, String(await SeatReservation.countDocuments({ tripId: tripRace._id, active: true })));
+  check('race left exactly one booking', (await collections.bookings.countDocuments({ tripId: tripRace._id })) === 1, String(await collections.bookings.countDocuments({ tripId: tripRace._id })));
+  check('race left exactly one active reservation', (await collections.seatReservations.countDocuments({ tripId: tripRace._id, active: true })) === 1, String(await collections.seatReservations.countDocuments({ tripId: tripRace._id, active: true })));
 }
 
 async function testCancellation() {
@@ -557,14 +556,14 @@ async function testCancellation() {
   check('cancel >48h before departure → 200', c90.status === 200, JSON.stringify(c90.data));
   check('90% of 1090 → 981', c90.data?.refund?.amount === 981 && c90.data?.refund?.percent === 90, JSON.stringify(c90.data?.refund));
   check('booking flips to REFUNDED', c90.data?.booking?.status === 'REFUNDED', c90.data?.booking?.status);
-  const doc90 = await Booking.findOne({ pnr: p90 }).lean();
+  const doc90 = await collections.bookings.findOne({ pnr: p90 });
   check(
     'refund audited on the document',
     doc90.refundAmount === 981 && doc90.refundPercent === 90 && doc90.cancelledAt instanceof Date,
     JSON.stringify({ amount: doc90.refundAmount, percent: doc90.refundPercent }),
   );
   check('reason records a paid booking', doc90.cancelReason === 'Cancelled after payment (refund applied)', doc90.cancelReason);
-  const rows90 = await SeatReservation.find({ bookingId: doc90._id }).lean();
+  const rows90 = await collections.seatReservations.find({ bookingId: doc90._id }).toArray();
   check(
     'confirmed seats released after cancellation',
     rows90.length === 2 && rows90.every((r) => !r.active && r.status === 'RELEASED'),
@@ -590,9 +589,9 @@ async function testCancellation() {
   const pendPnr = pend.data?.booking?.pnr;
   const cPre = await api('POST', `/bookings/${pendPnr}/cancel`, { body: { phone: PHONE } });
   check('pre-payment cancel → 0% CANCELLED', cPre.status === 200 && cPre.data?.refund?.amount === 0 && cPre.data?.refund?.percent === 0 && cPre.data?.booking?.status === 'CANCELLED', JSON.stringify(cPre.data));
-  const preDoc = await Booking.findOne({ pnr: pendPnr }).lean();
+  const preDoc = await collections.bookings.findOne({ pnr: pendPnr });
   check('reason records an unpaid booking', preDoc.cancelReason === 'Cancelled before payment', preDoc.cancelReason);
-  const preRows = await SeatReservation.find({ bookingId: preDoc._id }).lean();
+  const preRows = await collections.seatReservations.find({ bookingId: preDoc._id }).toArray();
   check('held seats released too', preRows.length === 1 && preRows.every((r) => !r.active && r.status === 'RELEASED'), JSON.stringify(preRows.map((r) => r.status)));
 
   const again = await api('POST', `/bookings/${pendPnr}/cancel`, { body: { phone: PHONE } });
@@ -602,26 +601,26 @@ async function testCancellation() {
   const gone = await seedBooking(tripGone, trainGone, { status: 'BOOKED', hold: 'CONFIRMED' });
   const cGone = await api('POST', `/bookings/${gone.pnr}/cancel`, { body: { phone: PHONE } });
   check('cancel after departure → 400', cGone.status === 400, JSON.stringify(cGone.data));
-  const goneDoc = await Booking.findById(gone._id).lean();
+  const goneDoc = await collections.bookings.findOne({ _id: gone._id });
   check('departed booking left BOOKED', goneDoc.status === 'BOOKED', goneDoc.status);
-  const goneRows = await SeatReservation.find({ bookingId: gone._id }).lean();
+  const goneRows = await collections.seatReservations.find({ bookingId: gone._id }).toArray();
   check('departed booking seats untouched', goneRows.every((r) => r.active && r.status === 'CONFIRMED'), JSON.stringify(goneRows.map((r) => r.status)));
 
   // ── a lapsed hold is lazily closed out on cancel … ──
   const lazy = await api('POST', '/bookings', { body: mkBody({ date: dhakaDate(DEP.main) }) });
   const lazyPnr = lazy.data?.booking?.pnr;
-  await Booking.updateOne({ pnr: lazyPnr }, { $set: { expiresAt: new Date(Date.now() - 60_000) } });
+  await collections.bookings.updateOne({ pnr: lazyPnr }, { $set: setPatch({ expiresAt: new Date(Date.now() - 60_000) }) });
   const cLazy = await api('POST', `/bookings/${lazyPnr}/cancel`, { body: { phone: PHONE } });
   check('lapsed hold → cancel 400 (EXPIRED)', cLazy.status === 400 && JSON.stringify(cLazy.data).includes('EXPIRED'), JSON.stringify(cLazy.data));
-  const lazyDoc = await Booking.findOne({ pnr: lazyPnr }).lean();
+  const lazyDoc = await collections.bookings.findOne({ pnr: lazyPnr });
   check('lazy expiry flipped the booking to EXPIRED', lazyDoc.status === 'EXPIRED', lazyDoc.status);
-  const lazyRows = await SeatReservation.find({ bookingId: lazyDoc._id }).lean();
+  const lazyRows = await collections.seatReservations.find({ bookingId: lazyDoc._id }).toArray();
   check('…and freed its seats', lazyRows.every((r) => !r.active && r.status === 'EXPIRED'), JSON.stringify(lazyRows.map((r) => r.status)));
 
   // ── … and on details reads ──
   const lazy2 = await api('POST', '/bookings', { body: mkBody({ date: dhakaDate(DEP.main) }) });
   const lazy2Pnr = lazy2.data?.booking?.pnr;
-  await Booking.updateOne({ pnr: lazy2Pnr }, { $set: { expiresAt: new Date(Date.now() - 60_000) } });
+  await collections.bookings.updateOne({ pnr: lazy2Pnr }, { $set: setPatch({ expiresAt: new Date(Date.now() - 60_000) }) });
   const dLazy = await api('GET', `/bookings/${lazy2Pnr}?phone=${PHONE}`);
   check('details close out a lapsed hold → 200 EXPIRED', dLazy.status === 200 && dLazy.data?.booking?.status === 'EXPIRED', JSON.stringify(dLazy.data?.booking?.status));
 }
@@ -640,9 +639,9 @@ async function testSweepOnCreate() {
 
   const fresh = await api('POST', '/bookings', { body: mkBody({ date: dhakaDate(DEP.main) }) });
   check('create still succeeds alongside lapsed bookings → 201', fresh.status === 201, JSON.stringify(fresh.data));
-  const lapsedDoc = await Booking.findById(lapsed._id).lean();
+  const lapsedDoc = await collections.bookings.findOne({ _id: lapsed._id });
   check('sweep expired the lapsed booking', lapsedDoc.status === 'EXPIRED', lapsedDoc.status);
-  const lapsedRows = await SeatReservation.find({ bookingId: lapsed._id }).lean();
+  const lapsedRows = await collections.seatReservations.find({ bookingId: lapsed._id }).toArray();
   check('sweep freed its held seats', lapsedRows.length === 1 && lapsedRows.every((r) => !r.active && r.status === 'EXPIRED'), JSON.stringify(lapsedRows.map((r) => r.status)));
 }
 
@@ -656,18 +655,9 @@ async function main() {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     console.log(`Replica set ready: ${replSet.getUri()}`);
 
-    await mongoose.connect(replSet.getUri());
-
-    await Promise.all([
-      Train.syncIndexes(),
-      Coach.syncIndexes(),
-      Seat.syncIndexes(),
-      Trip.syncIndexes(),
-      Booking.syncIndexes(),
-      Payment.syncIndexes(),
-      SeatReservation.syncIndexes(),
-    ]);
-    console.log('Indexes synced.');
+    // Opens the app's own connection (the same one `collections.*` reads
+    // through) and applies every index — no separate sync needed.
+    await connectTestDatabase(replSet.getUri());
 
     server = http.createServer(createApp()).listen(0);
     await new Promise((resolve) => server.once('listening', resolve));
@@ -690,7 +680,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve)).catch(() => {});
-    await mongoose.disconnect().catch(() => {});
+    await disconnectTestDatabase().catch(() => {});
     if (replSet) await replSet.stop().catch(() => {});
     process.exit(process.exitCode ?? (failed === 0 ? 0 : 1));
   }

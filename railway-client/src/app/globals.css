@@ -171,6 +171,127 @@
   }
 }
 
+/* ------------------------- 3D hero animations ------------------------- */
+@keyframes hero-float-3d {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 42px) rotateX(6deg) rotateY(-10deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 56px) rotateX(10deg) rotateY(-4deg);
+  }
+}
+
+@keyframes hero-chip-bob {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 68px);
+  }
+  50% {
+    transform: translate3d(0, -8px, 84px);
+  }
+}
+
+@keyframes hero-chip-bob-alt {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 60px);
+  }
+  50% {
+    transform: translate3d(0, 8px, 76px);
+  }
+}
+
+@keyframes hero-orbit-spin {
+  from {
+    transform: rotateX(72deg) rotateY(-12deg) rotateZ(0deg);
+  }
+  to {
+    transform: rotateX(72deg) rotateY(-12deg) rotateZ(360deg);
+  }
+}
+
+@keyframes hero-train-glide {
+  0% {
+    transform: translate3d(-12%, 0, 14px);
+  }
+  50% {
+    transform: translate3d(8%, -2px, 18px);
+  }
+  100% {
+    transform: translate3d(-12%, 0, 14px);
+  }
+}
+
+@keyframes hero-track-scroll {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: -32px 0;
+  }
+}
+
+@keyframes hero-sheen {
+  0%,
+  65% {
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-20deg);
+  }
+}
+
+.hero-perspective {
+  perspective: 1100px;
+}
+
+.hero-stage-3d {
+  transform-style: preserve-3d;
+  transform: rotateX(var(--rx, 4deg)) rotateY(var(--ry, -6deg));
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.hero-preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.hero-ticket-3d {
+  transform-style: preserve-3d;
+  animation: hero-float-3d 6s ease-in-out infinite;
+}
+
+.hero-chip-3d {
+  animation: hero-chip-bob 4.8s ease-in-out infinite;
+}
+
+.hero-chip-3d-alt {
+  animation: hero-chip-bob-alt 5.4s ease-in-out infinite;
+}
+
+.hero-orbit-3d {
+  animation: hero-orbit-spin 18s linear infinite;
+}
+
+.hero-train-3d {
+  animation: hero-train-glide 7s ease-in-out infinite;
+}
+
+.hero-sleepers-3d {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgb(255 255 255 / 0.38) 0 8px,
+    transparent 8px 32px
+  );
+  background-size: 32px 100%;
+  animation: hero-track-scroll 0.9s linear infinite;
+}
+
+.hero-sheen-bar {
+  animation: hero-sheen 5.5s ease-in-out infinite;
+}
+
 /* ------------------------- motion preference ------------------------- */
 @media (prefers-reduced-motion: reduce) {
   *,

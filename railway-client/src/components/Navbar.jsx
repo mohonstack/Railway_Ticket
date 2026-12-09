@@ -3,16 +3,28 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Menu, X } from "lucide-react";
+import {
+  Home,
+  LogIn,
+  LogOut,
+  Menu,
+  Search,
+  SearchCheck,
+  ShieldCheck,
+  Ticket,
+  TrainFront,
+  UserPlus,
+  X,
+} from "lucide-react";
 
 import { clearSession } from "@/lib/api";
 import { useSession } from "@/lib/hooks";
 
 const LINKS = [
-  { href: "/", label: "Home" },
-  { href: "/search", label: "Search" },
-  { href: "/account", label: "My bookings" },
-  { href: "/lookup", label: "Find a booking" },
+  { href: "/", label: "Home", icon: Home },
+  { href: "/search", label: "Search", icon: Search },
+  { href: "/account", label: "My bookings", icon: Ticket },
+  { href: "/lookup", label: "Find a booking", icon: SearchCheck },
 ];
 
 /**
@@ -85,59 +97,114 @@ export default function Navbar() {
   }
 
   const isCurrent = (href) => pathname === href;
+  const userInitial = user?.name?.trim()?.charAt(0)?.toUpperCase() || "R";
 
   return (
-    <header className="no-print sticky top-0 z-40 border-b border-base-300 bg-base-100/95 backdrop-blur">
-      <nav className="shell flex items-center gap-4 py-3" aria-label="Main">
+    <header className="no-print sticky top-0 z-40 border-b border-primary/15 bg-white/90 shadow-sm backdrop-blur-md">
+      {/* Bangladesh green → teal → crimson brand accent strip */}
+      <div
+        className="h-1 w-full bg-gradient-to-r from-primary via-accent to-secondary"
+        aria-hidden="true"
+      />
+      <nav className="shell flex items-center gap-3 py-2.5" aria-label="Main">
         <Link
           href="/"
-          className="text-xl font-bold tracking-tight text-primary"
+          className="group flex items-center gap-2.5 rounded-xl pr-2 transition-opacity hover:opacity-95"
           onClick={() => setOpen(false)}
         >
-          Rail<span className="text-secondary">Sathi</span>
+          <span className="relative flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-accent text-white shadow-sm shadow-primary/25 transition-transform duration-200 group-hover:scale-105">
+            <TrainFront size={19} aria-hidden="true" />
+            <span
+              className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-secondary"
+              aria-hidden="true"
+            />
+          </span>
+          <span className="flex flex-col leading-none">
+            <span className="text-lg font-extrabold tracking-tight text-primary">
+              Rail<span className="text-secondary">Sathi</span>
+            </span>
+            <span className="text-[10px] font-medium tracking-wide text-muted">
+              Bangladesh Rail Demo
+            </span>
+          </span>
         </Link>
 
         {/* Desktop links */}
-        <div className="hidden items-center gap-1 md:flex">
-          {LINKS.map((link) => (
-            <Link
-              key={link.href}
-              href={link.href}
-              aria-current={isCurrent(link.href) ? "page" : undefined}
-              className={`btn btn-ghost btn-sm ${isCurrent(link.href) ? "btn-active" : ""}`}
-            >
-              {link.label}
-            </Link>
-          ))}
+        <div className="ml-2 hidden items-center gap-1 md:flex">
+          {LINKS.map((link) => {
+            const Icon = link.icon;
+            const active = isCurrent(link.href);
+            return (
+              <Link
+                key={link.href}
+                href={link.href}
+                aria-current={active ? "page" : undefined}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-all duration-150 ${
+                  active
+                    ? "bg-primary/12 text-primary ring-1 ring-primary/25 shadow-2xs"
+                    : "text-base-content/80 hover:bg-primary/8 hover:text-primary"
+                }`}
+              >
+                <Icon
+                  size={15}
+                  className={active ? "text-primary" : "text-muted"}
+                  aria-hidden="true"
+                />
+                {link.label}
+              </Link>
+            );
+          })}
         </div>
 
         {/* Desktop auth area */}
         <div className="ml-auto hidden items-center gap-2 md:flex">
           {user ? (
             <>
-              <span className="text-sm">
-                Hi, <span className="font-medium">{user.name}</span>
+              <span className="inline-flex items-center gap-2 rounded-full border border-primary/20 bg-emerald-50/70 py-1 pr-3 pl-1 text-sm">
+                <span
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-primary to-accent text-xs font-bold text-white"
+                  aria-hidden="true"
+                >
+                  {userInitial}
+                </span>
+                <span className="font-medium text-base-content">{user.name}</span>
               </span>
               {isAdmin && (
                 <Link
                   href="/admin"
-                  className={`btn btn-sm btn-secondary ${pathname.startsWith("/admin") ? "btn-active" : ""}`}
+                  className={`btn btn-sm border-0 bg-gradient-to-r from-secondary to-rose-600 text-white shadow-xs hover:brightness-105 ${
+                    pathname.startsWith("/admin") ? "ring-2 ring-secondary/40" : ""
+                  }`}
                 >
+                  <ShieldCheck size={15} aria-hidden="true" />
                   Admin console
                 </Link>
               )}
-              <button type="button" onClick={logout} className="btn btn-sm btn-outline">
+              <button
+                type="button"
+                onClick={logout}
+                className="btn btn-sm btn-outline border-base-300 hover:border-error/50 hover:bg-error/10 hover:text-error"
+              >
+                <LogOut size={14} aria-hidden="true" />
                 Sign out
               </button>
             </>
           ) : (
             <>
-              <Link href="/login" className="btn btn-sm btn-outline">
+              <Link
+                href="/login"
+                className="btn btn-sm btn-outline border-primary/30 text-primary hover:border-primary hover:bg-primary/10"
+              >
+                <LogIn size={14} aria-hidden="true" />
                 Sign in
               </Link>
-              {/* Outline, never primary — the page's own CTA owns the single
-                  primary button (UI-UX §2.2), and both breakpoints match. */}
-              <Link href="/register" className="btn btn-sm btn-outline">
+              {/* Outlined/tinted, never solid primary — the page's own CTA owns
+                  the single primary button (UI-UX §2.2), and both breakpoints match. */}
+              <Link
+                href="/register"
+                className="btn btn-sm border border-primary/30 bg-gradient-to-r from-emerald-50 to-teal-50 text-primary hover:border-primary hover:from-primary hover:to-accent hover:text-white"
+              >
+                <UserPlus size={14} aria-hidden="true" />
                 Create account
               </Link>
             </>
@@ -148,7 +215,7 @@ export default function Navbar() {
         <button
           ref={triggerRef}
           type="button"
-          className="btn btn-ghost btn-sm ml-auto md:hidden"
+          className="btn btn-ghost btn-sm ml-auto rounded-lg text-primary hover:bg-primary/10 md:hidden"
           aria-expanded={open}
           aria-controls="mobile-nav"
           onClick={() => setOpen(true)}
@@ -162,7 +229,7 @@ export default function Navbar() {
       {open && (
         <>
           <div
-            className="fixed inset-0 z-40 bg-black/40 md:hidden"
+            className="fixed inset-0 z-40 bg-slate-900/45 backdrop-blur-xs md:hidden"
             aria-hidden="true"
             onClick={closeDrawer}
           />
@@ -172,15 +239,24 @@ export default function Navbar() {
             role="dialog"
             aria-modal="true"
             aria-label="Menu"
-            className="fixed inset-y-0 right-0 z-50 flex w-72 max-w-[85vw] flex-col gap-1 overflow-y-auto border-l border-base-300 bg-base-100 p-4 shadow-xl md:hidden"
+            className="fixed inset-y-0 right-0 z-50 flex w-72 max-w-[85vw] flex-col gap-1.5 overflow-y-auto border-l border-primary/15 bg-base-100 p-4 shadow-2xl md:hidden"
           >
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-lg font-bold text-primary">
-                Rail<span className="text-secondary">Sathi</span>
+            <div
+              className="-mx-4 -mt-4 mb-3 h-1.5 bg-gradient-to-r from-primary via-accent to-secondary"
+              aria-hidden="true"
+            />
+            <div className="mb-3 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-lg font-extrabold text-primary">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-accent text-white">
+                  <TrainFront size={17} aria-hidden="true" />
+                </span>
+                <span>
+                  Rail<span className="text-secondary">Sathi</span>
+                </span>
               </span>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
+                className="btn btn-ghost btn-sm rounded-lg"
                 onClick={closeDrawer}
               >
                 <X size={20} aria-hidden="true" />
@@ -188,41 +264,83 @@ export default function Navbar() {
               </button>
             </div>
 
-            {LINKS.map((link) => (
-              <Link
-                key={link.href}
-                href={link.href}
-                aria-current={isCurrent(link.href) ? "page" : undefined}
-                className={`btn btn-ghost justify-start ${
-                  isCurrent(link.href) ? "btn-active" : ""
-                }`}
-                onClick={closeDrawer}
-              >
-                {link.label}
-              </Link>
-            ))}
+            {LINKS.map((link) => {
+              const Icon = link.icon;
+              const active = isCurrent(link.href);
+              return (
+                <Link
+                  key={link.href}
+                  href={link.href}
+                  aria-current={active ? "page" : undefined}
+                  className={`flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
+                    active
+                      ? "bg-primary/12 text-primary ring-1 ring-primary/25 font-semibold"
+                      : "text-base-content/85 hover:bg-primary/8 hover:text-primary"
+                  }`}
+                  onClick={closeDrawer}
+                >
+                  <Icon
+                    size={17}
+                    className={active ? "text-primary" : "text-muted"}
+                    aria-hidden="true"
+                  />
+                  {link.label}
+                </Link>
+              );
+            })}
 
             <div className="mt-4 border-t border-base-300 pt-4">
               {user ? (
                 <div className="vstack gap-2">
-                  <p className="muted text-sm">
-                    Signed in as <span className="font-medium text-base-content">{user.name}</span>
-                  </p>
+                  <div className="flex items-center gap-2.5 rounded-xl bg-emerald-50/80 px-3 py-2">
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-primary to-accent text-sm font-bold text-white"
+                      aria-hidden="true"
+                    >
+                      {userInitial}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="hint">Signed in as</p>
+                      <p className="truncate text-sm font-semibold text-base-content">
+                        {user.name}
+                      </p>
+                    </div>
+                  </div>
                   {isAdmin && (
-                    <Link href="/admin" className="btn btn-secondary" onClick={closeDrawer}>
+                    <Link
+                      href="/admin"
+                      className="btn border-0 bg-gradient-to-r from-secondary to-rose-600 text-white"
+                      onClick={closeDrawer}
+                    >
+                      <ShieldCheck size={16} aria-hidden="true" />
                       Admin console
                     </Link>
                   )}
-                  <button type="button" onClick={logout} className="btn btn-outline">
+                  <button
+                    type="button"
+                    onClick={logout}
+                    className="btn btn-outline border-base-300 hover:border-error/50 hover:bg-error/10 hover:text-error"
+                  >
+                    <LogOut size={16} aria-hidden="true" />
                     Sign out
                   </button>
                 </div>
               ) : (
                 <div className="vstack gap-2">
-                  <Link href="/login" className="btn btn-outline" onClick={closeDrawer}>
+                  <Link
+                    href="/login"
+                    className="btn btn-outline border-primary/30 text-primary hover:border-primary hover:bg-primary/10"
+                    onClick={closeDrawer}
+                  >
+                    <LogIn size={16} aria-hidden="true" />
                     Sign in
                   </Link>
-                  <Link href="/register" className="btn btn-outline" onClick={closeDrawer}>
+                  <Link
+                    href="/register"
+                    className="btn border border-primary/30 bg-gradient-to-r from-emerald-50 to-teal-50 text-primary hover:border-primary hover:from-primary hover:to-accent hover:text-white"
+                    onClick={closeDrawer}
+                  >
+                    <UserPlus size={16} aria-hidden="true" />
                     Create account
                   </Link>
                 </div>

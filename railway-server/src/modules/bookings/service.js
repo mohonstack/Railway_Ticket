@@ -16,11 +16,16 @@
  *
  * The frontend is never trusted for money or state: fare is computed here
  * from trip geometry (BR-007) and every status transition is guarded.
+ *
+ * Ids arriving as strings (URL params, the JWT `sub`) are cast here — the
+ * driver compares ObjectId to ObjectId and would otherwise silently match
+ * nothing.
  */
 import { randomBytes } from 'node:crypto';
-import mongoose from 'mongoose';
-import { Booking, Payment, Train, Trip } from '../../models/index.js';
+import { collections } from '../../models/index.js';
 import { badRequest, notFound, conflict, unauthorized } from '../../utils/httpError.js';
+import { insertDoc, setPatch } from '../../utils/documents.js';
+import { toObjectId, toOptionalObjectId } from '../../utils/ids.js';
 import { withTransaction } from '../../utils/transaction.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -65,15 +70,6 @@ const CREATE_ATTEMPTS = 5;
 /** System identity for sweeps — inventory requires an actor (requirement 8). */
 const SYSTEM_ACTOR = { role: 'admin' };
 
-/** A malformed id is a 400; a well-formed unknown one is a 404. */
-function toObjectId(value, label) {
-  try {
-    return new mongoose.Types.ObjectId(String(value));
-  } catch {
-    throw badRequest(`Invalid ${label} id.`);
-  }
-}
-
 /** Normalise and validate a PNR coming from the URL. */
 export function parsePnr(pnr) {
   const value = String(pnr ?? '').trim().toUpperCase();
@@ -84,7 +80,7 @@ export function parsePnr(pnr) {
 /** Resolve a PNR to a booking document, or 404. */
 export async function loadByPnr(pnr) {
   const value = parsePnr(pnr);
-  const booking = await Booking.findOne({ pnr: value });
+  const booking = await collections.bookings.findOne({ pnr: value });
   if (!booking) throw notFound('Booking not found.');
   return booking;
 }
@@ -92,7 +88,7 @@ export async function loadByPnr(pnr) {
 /** Resolve an id to a booking document, or 404 (read-only). */
 export async function loadById(bookingId) {
   const _id = toObjectId(bookingId, 'booking');
-  const booking = await Booking.findById(_id);
+  const booking = await collections.bookings.findOne({ _id });
   if (!booking) throw notFound('Booking not found.');
   return booking;
 }
@@ -118,9 +114,9 @@ export async function getOwnedBooking(pnr, actor) {
 export async function expireLapsedBooking(bookingId, { actor } = {}) {
   const _id = toObjectId(bookingId, 'booking');
   return withTransaction(async (session) => {
-    const updated = await Booking.findOneAndUpdate(
+    const updated = await collections.bookings.findOneAndUpdate(
       { _id, status: 'PENDING_PAYMENT' },
-      { $set: { status: 'EXPIRED', expiresAt: null } },
+      { $set: { status: 'EXPIRED', expiresAt: null, updatedAt: new Date() } },
       { session, returnDocument: 'after' },
     );
     if (!updated) return null;
@@ -152,7 +148,7 @@ export async function getPayableBooking(pnr, actor, now = new Date()) {
     throw conflict('Your seat hold expired before payment completed — please search again.');
   }
 
-  const trip = await Trip.findById(booking.tripId).lean();
+  const trip = await collections.trips.findOne({ _id: booking.tripId });
   if (!trip) throw notFound('Trip not found.');
   if (trip.status !== 'SCHEDULED') {
     throw conflict('This train is no longer operating — the booking cannot be paid.');
@@ -180,9 +176,16 @@ export async function getPayableBooking(pnr, actor, now = new Date()) {
 export async function markPaid(bookingId, { paymentId, session } = {}) {
   if (!session) throw new Error('bookings.markPaid requires an open transaction session.');
   const _id = toObjectId(bookingId, 'booking');
-  return Booking.findOneAndUpdate(
+  return collections.bookings.findOneAndUpdate(
     { _id, status: 'PENDING_PAYMENT' },
-    { $set: { status: 'BOOKED', paymentId, expiresAt: null } },
+    {
+      $set: {
+        status: 'BOOKED',
+        paymentId: toOptionalObjectId(paymentId, 'Payment'),
+        expiresAt: null,
+        updatedAt: new Date(),
+      },
+    },
     { session, returnDocument: 'after' },
   );
 }
@@ -195,9 +198,9 @@ export async function markPaid(bookingId, { paymentId, session } = {}) {
 export async function markExpired(bookingId, { session } = {}) {
   if (!session) throw new Error('bookings.markExpired requires an open transaction session.');
   const _id = toObjectId(bookingId, 'booking');
-  return Booking.findOneAndUpdate(
+  return collections.bookings.findOneAndUpdate(
     { _id, status: 'PENDING_PAYMENT' },
-    { $set: { status: 'EXPIRED', expiresAt: null } },
+    { $set: { status: 'EXPIRED', expiresAt: null, updatedAt: new Date() } },
     { session, returnDocument: 'after' },
   );
 }
@@ -250,7 +253,7 @@ async function closeIfLapsed(booking) {
 /** Payment facts for a ticket — the booking document carries only the link. */
 async function loadPayment(booking) {
   if (!booking.paymentId) return null;
-  return Payment.findById(booking.paymentId).lean();
+  return collections.payments.findOne({ _id: booking.paymentId });
 }
 
 /** Ticket seat label: `A1` when the number already carries the coach. */
@@ -333,10 +336,13 @@ function presentDetails(booking, { trip, train, payment = null } = {}) {
  * Returns `{ expired }`.
  */
 export async function sweepExpiredBookings({ now = new Date(), limit = 100 } = {}) {
-  const lapsed = await Booking.find({ status: 'PENDING_PAYMENT', expiresAt: { $lte: now } })
-    .select('_id')
+  const lapsed = await collections.bookings
+    .find(
+      { status: 'PENDING_PAYMENT', expiresAt: { $lte: now } },
+      { projection: { _id: 1 } },
+    )
     .limit(limit)
-    .lean();
+    .toArray();
   let expired = 0;
   for (const row of lapsed) {
     if (await expireLapsedBooking(row._id, { actor: SYSTEM_ACTOR })) expired += 1;
@@ -401,10 +407,10 @@ function shapeCreateInput(body) {
  * (EC-005). Fare is derived from this geometry, never from the body.
  */
 async function resolveJourney({ trainNumber, date, from, to }) {
-  const train = await Train.findOne({ number: trainNumber, active: true });
+  const train = await collections.trains.findOne({ number: trainNumber, active: true });
   if (!train) throw notFound('No active train runs under that train number.');
 
-  const trip = await Trip.findOne({
+  const trip = await collections.trips.findOne({
     serviceDate: date,
     trainId: train._id,
     'stops.stationCode': { $all: [from, to] },
@@ -470,32 +476,42 @@ export async function createBooking(body = {}, actor = null) {
         // Fresh PNR + document per attempt: a duplicate key (or a transient
         // abort the driver re-runs) always starts from new identities —
         // never a half-written document.
-        const bookingDoc = await new Booking({
-          pnr: generatePnr(),
-          tripId: trip._id,
-          routeId: trip.routeId,
-          serviceDate: input.date,
-          classCode: input.classCode,
-          boardSeq,
-          alightSeq,
-          boardStationCode: input.from,
-          alightStationCode: input.to,
-          journeyFromName: board.stationName,
-          journeyToName: alight.stationName,
-          passengers: input.passengers.map((p, i) => ({
-            ...p,
-            seatId: seats[i].seatId,
-            coachCode: seats[i].coachCode,
-            seatNumber: seats[i].seatNumber,
-          })),
-          farePerPassenger,
-          totalFare,
-          userId: actor?.userId ?? null,
-          phone: input.phone,
-          email: input.email,
-          status: 'PENDING_PAYMENT',
-          expiresAt: new Date(Date.now() + HOLD_TTL_MS),
-        }).save({ session });
+        const bookingDoc = await insertDoc(
+          collections.bookings,
+          {
+            pnr: generatePnr(),
+            tripId: trip._id,
+            routeId: trip.routeId,
+            serviceDate: input.date,
+            classCode: input.classCode,
+            boardSeq,
+            alightSeq,
+            boardStationCode: input.from,
+            alightStationCode: input.to,
+            journeyFromName: board.stationName,
+            journeyToName: alight.stationName,
+            passengers: input.passengers.map((p, i) => ({
+              ...p,
+              seatId: seats[i].seatId,
+              coachCode: seats[i].coachCode,
+              seatNumber: seats[i].seatNumber,
+            })),
+            farePerPassenger,
+            totalFare,
+            currency: 'BDT',
+            userId: actor?.userId ? toObjectId(actor.userId, 'User') : null,
+            phone: input.phone,
+            email: input.email,
+            status: 'PENDING_PAYMENT',
+            expiresAt: new Date(Date.now() + HOLD_TTL_MS),
+            refundAmount: null,
+            refundPercent: null,
+            cancelledAt: null,
+            cancelReason: null,
+            paymentId: null,
+          },
+          { session },
+        );
 
         const held = await holdSeats(
           {
@@ -511,9 +527,12 @@ export async function createBooking(body = {}, actor = null) {
         );
 
         // The reservation deadline is authoritative (DATABASE §6): mirror it.
-        bookingDoc.expiresAt = held.expiresAt;
-        await bookingDoc.save({ session });
-        return bookingDoc;
+        await collections.bookings.updateOne(
+          { _id: bookingDoc._id },
+          { $set: setPatch({ expiresAt: held.expiresAt }) },
+          { session },
+        );
+        return { ...bookingDoc, expiresAt: held.expiresAt };
       });
 
       return presentDetails(booking, { trip, train, payment: null });
@@ -540,9 +559,9 @@ export async function getBookingDetails({ pnr, phone = null, actor = null } = {}
   assertBookingOwnership(booking, owner);
   booking = await closeIfLapsed(booking);
 
-  const trip = await Trip.findById(booking.tripId);
+  const trip = await collections.trips.findOne({ _id: booking.tripId });
   if (!trip) throw notFound('Trip not found.');
-  const train = await Train.findById(trip.trainId);
+  const train = await collections.trains.findOne({ _id: trip.trainId });
   const payment = await loadPayment(booking);
   return presentDetails(booking, { trip, train, payment });
 }
@@ -567,7 +586,7 @@ export async function cancelBooking({ pnr, phone = null, actor = null } = {}) {
     throw badRequest(`This booking is ${booking.status} and can no longer be cancelled.`);
   }
 
-  const trip = await Trip.findById(booking.tripId);
+  const trip = await collections.trips.findOne({ _id: booking.tripId });
   if (!trip) throw notFound('Trip not found.');
   const board = trip.stops.find((s) => s.seq === booking.boardSeq) ?? trip.stops[booking.boardSeq];
   const departureAt = board ? new Date(board.departureAt) : null;
@@ -583,7 +602,7 @@ export async function cancelBooking({ pnr, phone = null, actor = null } = {}) {
 
   await withTransaction(async (session) => {
     // Guarded flip: whoever loses the double-cancel race modifies 0 rows.
-    const res = await Booking.updateOne(
+    const res = await collections.bookings.updateOne(
       { _id: booking._id, status: booking.status },
       {
         $set: {
@@ -595,6 +614,7 @@ export async function cancelBooking({ pnr, phone = null, actor = null } = {}) {
             ? 'Cancelled after payment (refund applied)'
             : 'Cancelled before payment',
           expiresAt: null,
+          updatedAt: new Date(),
         },
       },
       { session },
@@ -606,7 +626,7 @@ export async function cancelBooking({ pnr, phone = null, actor = null } = {}) {
   });
 
   const updated = await loadById(booking._id);
-  const train = await Train.findById(trip.trainId);
+  const train = await collections.trains.findOne({ _id: trip.trainId });
   const payment = await loadPayment(updated);
   return {
     booking: presentDetails(updated, { trip, train, payment }),
@@ -625,7 +645,7 @@ export async function cancelBooking({ pnr, phone = null, actor = null } = {}) {
  */
 export async function listBookings({ actor = null, phone = null } = {}) {
   const clauses = [];
-  if (actor?.userId != null) clauses.push({ userId: actor.userId });
+  if (actor?.userId != null) clauses.push({ userId: toObjectId(actor.userId, 'User') });
   if (actor?.phone) clauses.push({ phone: actor.phone });
   if (clauses.length === 0 && phone) clauses.push({ phone: String(phone).trim() });
   if (clauses.length === 0) {
@@ -633,16 +653,23 @@ export async function listBookings({ actor = null, phone = null } = {}) {
   }
   const filter = clauses.length === 1 ? clauses[0] : { $or: clauses };
 
-  const rows = await Booking.find(filter)
+  const rows = await collections.bookings
+    .find(filter)
     .sort({ createdAt: -1, _id: -1 })
     .limit(100)
-    .lean();
+    .toArray();
 
   // trainName/trainNumber live on the train — two batched joins, not N.
-  const tripIds = [...new Set(rows.map((r) => String(r.tripId)))];
-  const trips = tripIds.length ? await Trip.find({ _id: { $in: tripIds } }).lean() : [];
-  const trainIds = [...new Set(trips.map((t) => String(t.trainId)))];
-  const trains = trainIds.length ? await Train.find({ _id: { $in: trainIds } }).lean() : [];
+  // Joined ids are hex strings in the documents; the driver needs real
+  // ObjectIds to match them.
+  const tripIds = [...new Set(rows.map((r) => String(r.tripId)))].map((id) => toObjectId(id, 'Trip id'));
+  const trips = tripIds.length
+    ? await collections.trips.find({ _id: { $in: tripIds } }).toArray()
+    : [];
+  const trainIds = [...new Set(trips.map((t) => String(t.trainId)))].map((id) => toObjectId(id, 'Train id'));
+  const trains = trainIds.length
+    ? await collections.trains.find({ _id: { $in: trainIds } }).toArray()
+    : [];
   const trainById = new Map(trains.map((t) => [String(t._id), t]));
   const trainByTrip = new Map(
     trips.map((t) => [String(t._id), trainById.get(String(t.trainId)) ?? null]),

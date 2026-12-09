@@ -20,21 +20,15 @@
  *
  * Run: node test/admin.test.js   (or: npm test from railway-server/)
  */
+import './helpers/env.js';
 import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
+import { ObjectId } from 'mongodb';
 
-import { Station } from '../src/modules/stations/model.js';
-import { Train } from '../src/modules/trains/model.js';
-import { Route } from '../src/modules/routes/model.js';
-import { Trip } from '../src/modules/trips/model.js';
-import { Coach } from '../src/modules/coaches/model.js';
-import { Seat } from '../src/models/seat.js';
-import { SeatReservation } from '../src/models/seatReservation.js';
-import { Booking } from '../src/models/booking.js';
-import { User } from '../src/models/user.js';
+import { connectTestDatabase, disconnectTestDatabase, collections } from './helpers/db.js';
+import { insertDoc, insertDocs, setPatch, exists } from '../src/utils/documents.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Derived from the PID so a previous run killed mid-flight (its `finally`
@@ -109,27 +103,37 @@ function runNode(args, env) {
 // --- fixtures ---------------------------------------------------------------
 
 async function seedFixtures() {
-  const train = await Train.create({ number: '701', name: 'Sample Express', type: 'Express' });
-  await Station.create([
-    { code: 'DHA', name: 'Dhaka', city: 'Dhaka' },
-    { code: 'CTG', name: 'Chattogram', city: 'Chattogram' },
+  // Schema defaults that Mongoose used to apply are written out explicitly
+  // (`active`, `status`, `delayMinutes`) — the driver has no schema layer.
+  const train = await insertDoc(collections.trains, {
+    number: '701',
+    name: 'Sample Express',
+    type: 'Express',
+    active: true,
+  });
+  await insertDocs(collections.stations, [
+    { code: 'DHA', name: 'Dhaka', city: 'Dhaka', active: true },
+    { code: 'CTG', name: 'Chattogram', city: 'Chattogram', active: true },
   ]);
-  const route = await Route.create({
+  const route = await insertDoc(collections.routes, {
     code: 'DHA-CTG',
     name: 'Dhaka to Chattogram',
     originDepartureTime: '06:30',
     operatingDays: [0, 1, 2, 3, 4, 5, 6],
+    active: true,
     stops: [
       { seq: 0, stationCode: 'DHA', stationName: 'Dhaka', arrivalOffsetMin: null, departureOffsetMin: 0, kmFromOrigin: 0 },
       { seq: 1, stationCode: 'CTG', stationName: 'Chattogram', arrivalOffsetMin: 300, departureOffsetMin: 300, kmFromOrigin: 320 },
     ],
   });
   const serviceDate = '2099-01-05'; // far-future Monday → "upcoming" for stats
-  const trip = await Trip.create({
+  const trip = await insertDoc(collections.trips, {
     routeId: route._id,
     trainId: train._id,
     serviceDate,
     originDepartureAt: new Date(`${serviceDate}T00:30:00.000Z`),
+    status: 'SCHEDULED',
+    delayMinutes: 0,
     stops: [
       { seq: 0, stationCode: 'DHA', stationName: 'Dhaka', arrivalAt: null, departureAt: new Date(`${serviceDate}T00:30:00.000Z`), kmFromOrigin: 0 },
       { seq: 1, stationCode: 'CTG', stationName: 'Chattogram', arrivalAt: new Date(`${serviceDate}T05:30:00.000Z`), departureAt: new Date(`${serviceDate}T05:30:00.000Z`), kmFromOrigin: 320 },
@@ -153,7 +157,7 @@ async function seedFixtures() {
 
   // Created sequentially so `createdAt` differs — "newest first" is assertable.
   const mk = async (doc) => {
-    await Booking.create(doc);
+    await insertDoc(collections.bookings, doc);
     await sleep(5);
   };
 
@@ -196,8 +200,9 @@ async function main() {
   // in one transaction (utils/transaction.js).
   const mongod = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
   const MONGODB_URI = mongod.getUri();
-  // The test process seeds fixtures through Mongoose directly.
-  await mongoose.connect(MONGODB_URI);
+  // The test process seeds fixtures through the app's own connection — the
+  // same handle `collections.*` reads through, with every index applied.
+  await connectTestDatabase(MONGODB_URI);
 
   let childOut = '';
   const server = spawn(process.execPath, ['src/server.js'], {
@@ -255,6 +260,18 @@ async function main() {
       body: { email: 'user@example.com', password: 'secret12' },
     });
     check('login → 200 with token', login.status === 200 && typeof login.body?.token === 'string');
+    check(
+      'login issues Better Auth session token',
+      typeof login.body?.betterAuthToken === 'string' && login.body.betterAuthToken.length > 0,
+    );
+    const baSession = await call('GET', '/api/better-auth/get-session', {
+      token: login.body?.betterAuthToken,
+    });
+    check(
+      'GET /api/better-auth/get-session resolves Better Auth user',
+      baSession.status === 200 && baSession.body?.user?.email === 'user@example.com',
+      JSON.stringify(baSession.body),
+    );
 
     const wrongPw = await call('POST', '/api/auth/login', {
       body: { email: 'user@example.com', password: 'wrongpass' },
@@ -282,7 +299,10 @@ async function main() {
 
     // Admin identity for the rest of the suite (promoted directly — the
     // seed script already proved it can mint one).
-    await User.updateOne({ email: ADMIN_EMAIL }, { $set: { role: 'admin' } });
+    await collections.users.updateOne(
+      { email: ADMIN_EMAIL },
+      { $set: setPatch({ role: 'admin' }) },
+    );
     const adminLogin = await call('POST', '/api/auth/login', {
       body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
     });
@@ -493,15 +513,19 @@ async function main() {
       JSON.stringify(madeTrain.body),
     );
 
-    const trainDoc = await Train.findOne({ number: '1001' });
-    const trainCoaches = await Coach.find({ trainId: trainDoc._id }).sort({ sortOrder: 1 });
+    const trainDoc = await collections.trains.findOne({ number: '1001' });
+    const trainCoaches = await collections.coaches
+      .find({ trainId: trainDoc._id }, { sort: { sortOrder: 1 } })
+      .toArray();
     check('2 coaches generated', trainCoaches.length === 2, String(trainCoaches.length));
     check(
       'coach codes sequential per class',
       trainCoaches.map((c) => c.coachCode).join(',') === 'SH1,SH2',
       trainCoaches.map((c) => c.coachCode).join(','),
     );
-    const trainSeats = await Seat.find({ coachId: { $in: trainCoaches.map((c) => c._id) } });
+    const trainSeats = await collections.seats
+      .find({ coachId: { $in: trainCoaches.map((c) => c._id) } })
+      .toArray();
     check('96 seats generated (2×48)', trainSeats.length === 96, String(trainSeats.length));
     check('seat numbers restart per coach', trainSeats.filter((s) => s.seatNumber === '1').length === 2);
 
@@ -530,7 +554,7 @@ async function main() {
       token: adminToken,
     });
     check('zero coaches → 400', zeroCoaches.status === 400, JSON.stringify(zeroCoaches.body));
-    check('invalid creates wrote nothing', !(await Train.exists({ number: '1002' })));
+    check('invalid creates wrote nothing', !(await exists(collections.trains, { number: '1002' })));
 
     const trainList = await call('GET', '/api/admin/trains', { token: adminToken });
     check('list → 200', trainList.status === 200, JSON.stringify(trainList.body).slice(0, 200));
@@ -585,21 +609,25 @@ async function main() {
       relayout.status === 200 && relayout.body?.train?.classes?.length === 2,
       JSON.stringify(relayout.body),
     );
-    const relaidCoaches = await Coach.find({ trainId: trainDoc._id }).sort({ sortOrder: 1 });
+    const relaidCoaches = await collections.coaches
+      .find({ trainId: trainDoc._id }, { sort: { sortOrder: 1 } })
+      .toArray();
     check(
       'old coaches replaced',
       relaidCoaches.length === 3 &&
         relaidCoaches.map((c) => c.coachCode).join(',') === 'SH1,SN1,SN2',
       relaidCoaches.map((c) => c.coachCode).join(','),
     );
-    const relaidSeats = await Seat.find({ coachId: { $in: relaidCoaches.map((c) => c._id) } });
+    const relaidSeats = await collections.seats
+      .find({ coachId: { $in: relaidCoaches.map((c) => c._id) } })
+      .toArray();
     check('seats regenerated (24 + 2×20)', relaidSeats.length === 64, String(relaidSeats.length));
     const seatIdsBeforeDelete = relaidSeats.map((s) => s._id);
 
     const gone = await call('DELETE', '/api/admin/trains/1001', { token: adminToken });
     check('delete train without trips → 200', gone.status === 200 && gone.body?.ok === true, JSON.stringify(gone.body));
-    check('coaches removed with the train', !(await Coach.exists({ trainId: trainDoc._id })));
-    check('seats removed with the train', (await Seat.countDocuments({ _id: { $in: seatIdsBeforeDelete } })) === 0);
+    check('coaches removed with the train', !(await exists(collections.coaches, { trainId: trainDoc._id })));
+    check('seats removed with the train', (await collections.seats.countDocuments({ _id: { $in: seatIdsBeforeDelete } })) === 0);
     const afterTrainDelete = await call('GET', '/api/admin/trains', { token: adminToken });
     check('deleted train gone from list', !afterTrainDelete.body?.trains?.some((t) => t.number === '1001'));
 
@@ -760,7 +788,7 @@ async function main() {
       token: adminToken,
     });
     check('malformed route code → 400', badRouteCode.status === 400, JSON.stringify(badRouteCode.body));
-    check('invalid creates wrote no routes', !(await Route.exists({ code: { $in: ['BAD-RT', 'DHA-RAJ-CTG', 'TEST-DUP', 'BAD-TM', 'BAD-DY', 'DHA--CTG'] } })));
+    check('invalid creates wrote no routes', !(await exists(collections.routes, { code: { $in: ['BAD-RT', 'DHA-RAJ-CTG', 'TEST-DUP', 'BAD-TM', 'BAD-DY', 'DHA--CTG'] } })));
 
     const routeList = await call('GET', '/api/admin/routes', { token: adminToken });
     check('list → 200', routeList.status === 200, JSON.stringify(routeList.body).slice(0, 200));
@@ -997,12 +1025,17 @@ async function main() {
       token: adminToken,
     });
     check('setup: trip C created', tripC.status === 201, JSON.stringify(tripC.body));
-    const train3001Doc = await Train.findOne({ number: '3001' });
-    const coach3001 = await Coach.findOne({ trainId: train3001Doc._id });
-    const seat3001 = await Seat.findOne({ coachId: coach3001._id }).sort({ sortOrder: 1 });
-    const standInBooking = await Booking.findOne({ pnr: 'PNRBK001' });
-    const seededHold = await SeatReservation.create({
-      tripId: tripC.body.trip.id,
+    const train3001Doc = await collections.trains.findOne({ number: '3001' });
+    const coach3001 = await collections.coaches.findOne({ trainId: train3001Doc._id });
+    const seat3001 = await collections.seats.findOne(
+      { coachId: coach3001._id },
+      { sort: { sortOrder: 1 } },
+    );
+    const standInBooking = await collections.bookings.findOne({ pnr: 'PNRBK001' });
+    const seededHold = await insertDoc(collections.seatReservations, {
+      // The API hands back the trip id as a string; the driver needs the
+      // real ObjectId the row is stored under (Mongoose used to cast it).
+      tripId: new ObjectId(tripC.body.trip.id),
       seatId: seat3001._id,
       coachId: coach3001._id,
       coachCode: coach3001.coachCode,
@@ -1031,7 +1064,7 @@ async function main() {
       JSON.stringify(cancelled.body),
     );
     check('cancel released the live hold', cancelled.body?.released === 1, String(cancelled.body?.released));
-    const holdAfter = await SeatReservation.findById(seededHold._id);
+    const holdAfter = await collections.seatReservations.findOne({ _id: seededHold._id });
     check('reservation row flipped to RELEASED', holdAfter?.status === 'RELEASED' && holdAfter?.active === false, `${holdAfter?.status}/${holdAfter?.active}`);
 
     const cancelAgain = await call('POST', `/api/admin/trips/${tripC.body.trip.id}/cancel`, { body: {}, token: adminToken });
@@ -1073,7 +1106,7 @@ async function main() {
     check('deleted trip gone from list', afterTripDelete.status === 200 && afterTripDelete.body?.trips?.length === 0, JSON.stringify(afterTripDelete.body));
   } finally {
     server.kill('SIGTERM');
-    await mongoose.disconnect();
+    await disconnectTestDatabase();
     await mongod.stop();
   }
 

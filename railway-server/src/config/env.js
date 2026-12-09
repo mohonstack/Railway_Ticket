@@ -15,6 +15,8 @@ const DEFAULTS = {
   CORS_ORIGIN: 'http://localhost:3000',
   // Development-only fallbacks. Both become REQUIRED in production (§7).
   JWT_SECRET: 'dev-only-insecure-jwt-secret-change-me',
+  BETTER_AUTH_SECRET: 'dev-only-insecure-better-auth-secret-change-me',
+  BETTER_AUTH_URL: 'http://localhost:4000',
   PAYMENT_WEBHOOK_SECRET: 'dev-only-insecure-webhook-secret-change-me',
   // Simulated payments only — AGENTS.md forbids real gateways.
   PAYMENT_PROVIDER: 'mock-sandbox',
@@ -110,6 +112,23 @@ function validate() {
     problems.push('JWT_SECRET must be at least 16 characters long.');
   }
 
+  // --- BETTER_AUTH_* ---
+  const rawBetterAuthSecret = process.env.BETTER_AUTH_SECRET?.trim();
+  const betterAuthSecret = rawBetterAuthSecret || DEFAULTS.BETTER_AUTH_SECRET;
+  if (isProduction && !rawBetterAuthSecret) {
+    problems.push('BETTER_AUTH_SECRET is required in production. Set a long random value.');
+  } else if (rawBetterAuthSecret && rawBetterAuthSecret.length < 16) {
+    problems.push('BETTER_AUTH_SECRET must be at least 16 characters long.');
+  }
+
+  const rawBetterAuthUrl = process.env.BETTER_AUTH_URL?.trim();
+  const betterAuthUrl = rawBetterAuthUrl
+    ? parseOrigin(rawBetterAuthUrl) || DEFAULTS.BETTER_AUTH_URL
+    : `http://localhost:${port}`;
+  if (rawBetterAuthUrl && !parseOrigin(rawBetterAuthUrl)) {
+    problems.push(`BETTER_AUTH_URL "${rawBetterAuthUrl}" is not a valid http(s) origin.`);
+  }
+
   // --- PAYMENT_* (simulated gateway only — AGENTS.md) ---
   const paymentProvider = process.env.PAYMENT_PROVIDER?.trim() || DEFAULTS.PAYMENT_PROVIDER;
   if (!VALID_PAYMENT_PROVIDERS.has(paymentProvider)) {
@@ -161,6 +180,8 @@ function validate() {
     corsOrigins: Object.freeze(corsOrigins),
     jwtSecret,
     jwtExpiresIn: '7d',
+    betterAuthSecret,
+    betterAuthUrl,
     paymentProvider,
     paymentMode,
     paymentWebhookSecret,

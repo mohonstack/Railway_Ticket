@@ -8,14 +8,20 @@
  * A token is minted only after the password verifies and the account is
  * active. Registration ALWAYS creates a `user` — the request body can never
  * choose its own role (§7: client input is untrusted).
+ *
+ * `passwordHash` is never selected by default: reads that need it ask for
+ * it explicitly (`projection` below), and every response is built by
+ * `publicUser`, which has no field for it.
  */
 import bcrypt from 'bcryptjs';
-import mongoose from 'mongoose';
-import { User } from '../../models/index.js';
+import { collections } from '../../models/index.js';
+import { BCRYPT_COST, USER_ROLES } from '../../models/user.js';
+import { getBetterAuth } from '../../config/betterAuth.js';
+import { insertDoc, setPatch } from '../../utils/documents.js';
+import { toObjectId } from '../../utils/ids.js';
 import { badRequest, conflict, forbidden, notFound, unauthorized } from '../../utils/httpError.js';
 import { signAuthToken } from '../../middleware/auth.js';
 
-const BCRYPT_COST = 10;
 const EMAIL_RE = /^\S+@\S+\.\S+$/;
 const PHONE_RE = /^\d{10,15}$/;
 
@@ -59,8 +65,9 @@ function validateCredentials({ name, email, password, phone }, { requireName }) 
 }
 
 /**
- * Create an account. Duplicate email → 409 (the unique index is the
- * authority; the pre-check just produces a nicer message most of the time).
+ * Create an account via Better Auth + RailSathi `users` profile.
+ * Duplicate email → 409 (the unique index is the authority; the pre-check
+ * just produces a nicer message most of the time).
  */
 export async function register(body = {}) {
   validateCredentials(body, { requireName: true });
@@ -68,52 +75,145 @@ export async function register(body = {}) {
   const name = body.name.trim();
   const phone = body.phone ? String(body.phone).trim() : null;
 
-  const existing = await User.findOne({ email });
+  const existing = await collections.users.findOne({ email });
   if (existing) throw conflict('An account with that email already exists.');
+
+  const auth = getBetterAuth();
+  let baResult;
+  try {
+    baResult = await auth.api.signUpEmail({
+      body: { name, email, password: body.password },
+    });
+  } catch (err) {
+    const code = err?.body?.code;
+    if (code === 'USER_ALREADY_EXISTS' || err?.statusCode === 422) {
+      throw conflict('An account with that email already exists.');
+    }
+    if (err?.statusCode === 400 && err?.body?.message) {
+      throw badRequest(err.body.message);
+    }
+    throw err;
+  }
 
   const passwordHash = await bcrypt.hash(body.password, BCRYPT_COST);
   let user;
   try {
-    user = await User.create({ name, email, phone, passwordHash, role: 'user' });
+    user = await insertDoc(collections.users, {
+      name,
+      email,
+      phone,
+      passwordHash,
+      betterAuthUserId: baResult?.user?.id ?? null,
+      role: 'user',
+      active: true,
+    });
   } catch (err) {
     if (err?.code === 11000) throw conflict('An account with that email already exists.');
     throw err;
   }
 
-  return { token: issueToken(user), user: publicUser(user) };
+  return {
+    token: issueToken(user),
+    user: publicUser(user),
+    betterAuthToken: baResult?.token ?? null,
+  };
 }
 
-/** Verify credentials → token. Wrong email and wrong password share one
- *  message so the endpoint cannot be used to enumerate accounts. */
+/** Verify credentials via Better Auth (with bcrypt fallback for seeded accounts) → token.
+ *  Wrong email and wrong password share one message so the endpoint cannot be used to enumerate accounts. */
 export async function login(body = {}) {
   if (!body.email || !body.password) {
     throw badRequest('Email and password are required.');
   }
   const email = String(body.email).trim().toLowerCase();
+  const password = String(body.password);
 
-  const user = await User.findOne({ email }).select('+passwordHash');
+  // Inclusive projection: the digest this function alone reads, plus exactly
+  // what `issueToken` and `publicUser` need.
+  let user = await collections.users.findOne(
+    { email },
+    {
+      projection: {
+        passwordHash: 1,
+        name: 1,
+        email: 1,
+        phone: 1,
+        role: 1,
+        active: 1,
+        betterAuthUserId: 1,
+      },
+    },
+  );
   const badCredentials = unauthorized('Invalid email or password.');
-  if (!user) throw badCredentials;
 
-  const match = await bcrypt.compare(String(body.password), user.passwordHash);
-  if (!match) throw badCredentials;
+  const auth = getBetterAuth();
+  let baResult = null;
+  try {
+    baResult = await auth.api.signInEmail({ body: { email, password } });
+  } catch {
+    baResult = null;
+  }
+
+  if (!baResult) {
+    if (!user) throw badCredentials;
+    const match = user.passwordHash ? await bcrypt.compare(password, user.passwordHash) : false;
+    if (!match) throw badCredentials;
+    if (!user.active) throw forbidden('This account has been deactivated.');
+
+    // Lazily mirror seeded accounts (e.g. seed:admin) into Better Auth.
+    try {
+      const synced = await auth.api.signUpEmail({
+        body: { name: user.name, email, password },
+      });
+      if (synced?.user?.id && !user.betterAuthUserId) {
+        await collections.users.updateOne(
+          { _id: user._id },
+          { $set: setPatch({ betterAuthUserId: synced.user.id }) },
+        );
+      }
+    } catch {
+      /* already present or concurrent sync */
+    }
+
+    return { token: issueToken(user), user: publicUser(user), betterAuthToken: null };
+  }
+
+  if (!user) {
+    const passwordHash = await bcrypt.hash(password, BCRYPT_COST);
+    user = await insertDoc(collections.users, {
+      name: baResult.user?.name || email.split('@')[0],
+      email,
+      phone: null,
+      passwordHash,
+      betterAuthUserId: baResult.user?.id ?? null,
+      role: 'user',
+      active: true,
+    });
+  }
 
   if (!user.active) throw forbidden('This account has been deactivated.');
 
-  return { token: issueToken(user), user: publicUser(user) };
+  return {
+    token: issueToken(user),
+    user: publicUser(user),
+    betterAuthToken: baResult?.token ?? null,
+  };
 }
 
 /** `GET /auth/me` — re-read the account behind the presented token. */
 export async function me(actor) {
   if (!actor?.userId) throw unauthorized('Token carries no usable identity.');
-  const user = await User.findById(actor.userId);
+  const user = await collections.users.findOne({ _id: toObjectId(actor.userId, 'User id') });
   if (!user) throw notFound('Account not found.');
   return publicUser(user);
 }
 
 /** All accounts for the user-management table — never the password hash. */
 export async function listUsers() {
-  const rows = await User.find().sort({ createdAt: -1 }).lean();
+  const rows = await collections.users
+    .find({}, { projection: { passwordHash: 0 } })
+    .sort({ createdAt: -1 })
+    .toArray();
   return {
     users: rows.map((u) => ({
       id: String(u._id),
@@ -133,11 +233,11 @@ export async function listUsers() {
  * would strand the panel with no way back in.
  */
 export async function updateUser(id, patch = {}, actor = {}) {
-  if (!mongoose.isValidObjectId(id)) throw badRequest('Invalid user id.');
+  const userId = toObjectId(id, 'User id');
   if (patch.role === undefined && patch.active === undefined) {
     throw badRequest('Nothing to update — provide role and/or active.');
   }
-  if (patch.role !== undefined && !['user', 'admin'].includes(patch.role)) {
+  if (patch.role !== undefined && !USER_ROLES.includes(patch.role)) {
     throw badRequest('Role must be "user" or "admin".');
   }
   if (patch.active !== undefined && typeof patch.active !== 'boolean') {
@@ -147,12 +247,13 @@ export async function updateUser(id, patch = {}, actor = {}) {
     throw badRequest('You cannot change your own role or access.');
   }
 
-  const user = await User.findById(id);
+  const user = await collections.users.findOne({ _id: userId });
   if (!user) throw notFound('User not found.');
 
-  if (patch.role !== undefined) user.role = patch.role;
-  if (patch.active !== undefined) user.active = patch.active;
-  await user.save();
+  const changes = {};
+  if (patch.role !== undefined) changes.role = patch.role;
+  if (patch.active !== undefined) changes.active = patch.active;
+  await collections.users.updateOne({ _id: user._id }, { $set: setPatch(changes) });
 
-  return publicUser(user);
+  return publicUser({ ...user, ...changes });
 }

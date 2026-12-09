@@ -10,9 +10,10 @@
  *   ADMIN_PASSWORD default admin12345   (min 6 chars, shown once)
  */
 import bcrypt from 'bcryptjs';
-import mongoose from 'mongoose';
-import { env } from '../src/config/env.js';
-import { User } from '../src/models/user.js';
+import { connectDatabase, disconnectDatabase } from '../src/config/db.js';
+import { BCRYPT_COST } from '../src/models/user.js';
+import { insertDoc, setPatch } from '../src/utils/documents.js';
+import { collections } from '../src/models/index.js';
 
 const email = (process.env.ADMIN_EMAIL || 'admin@railsathi.local').trim().toLowerCase();
 const password = process.env.ADMIN_PASSWORD || 'admin12345';
@@ -23,15 +24,19 @@ if (password.length < 6) {
 }
 
 async function main() {
-  await mongoose.connect(env.mongoUri);
+  // Connects and builds the indexes — the seed runs against the same
+  // schema-less collections the API does, so the unique `email` index is
+  // what makes this script safe to run twice.
+  await connectDatabase();
 
   try {
-    const existing = await User.findOne({ email });
+    const existing = await collections.users.findOne({ email });
     if (existing) {
       if (existing.role !== 'admin') {
-        existing.role = 'admin';
-        existing.active = true;
-        await existing.save();
+        await collections.users.updateOne(
+          { _id: existing._id },
+          { $set: setPatch({ role: 'admin', active: true }) },
+        );
         console.log(`Promoted existing account ${email} to admin.`);
       } else {
         console.log(`Admin ${email} already exists — nothing to do.`);
@@ -39,13 +44,20 @@ async function main() {
       return;
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    await User.create({ name: 'Administrator', email, phone: null, passwordHash, role: 'admin' });
+    const passwordHash = await bcrypt.hash(password, BCRYPT_COST);
+    await insertDoc(collections.users, {
+      name: 'Administrator',
+      email,
+      phone: null,
+      passwordHash,
+      role: 'admin',
+      active: true,
+    });
     console.log('Admin account created:');
     console.log(`  email:    ${email}`);
     console.log(`  password: ${password}`);
   } finally {
-    await mongoose.disconnect();
+    await disconnectDatabase();
   }
 }
 

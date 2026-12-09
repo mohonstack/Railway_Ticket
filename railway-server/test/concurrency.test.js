@@ -7,15 +7,11 @@
  * Requires a replica set (transactions) — `mongodb-memory-server` provides one.
  * Run: node test/concurrency.test.js
  */
+import './helpers/env.js';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 
-import { Train } from '../src/models/train.js';
-import { Coach } from '../src/models/coach.js';
-import { Seat } from '../src/models/seat.js';
-import { Trip } from '../src/models/trip.js';
-import { Booking } from '../src/models/booking.js';
-import { SeatReservation } from '../src/models/seatReservation.js';
+import { connectTestDatabase, disconnectTestDatabase, collections, getDb } from './helpers/db.js';
+import { insertDoc, insertDocs, setPatch, exists, newId } from '../src/utils/documents.js';
 import {
   HOLD_TTL_MS,
   getAvailability,
@@ -81,16 +77,16 @@ const STOPS = [
 /** Wipe everything, then seed a fresh train/coach/seats. */
 async function setup(seatCount = 10) {
   await Promise.all([
-    Train.deleteMany({}),
-    Coach.deleteMany({}),
-    Seat.deleteMany({}),
-    Trip.deleteMany({}),
-    Booking.deleteMany({}),
-    SeatReservation.deleteMany({}),
+    collections.trains.deleteMany({}),
+    collections.coaches.deleteMany({}),
+    collections.seats.deleteMany({}),
+    collections.trips.deleteMany({}),
+    collections.bookings.deleteMany({}),
+    collections.seatReservations.deleteMany({}),
   ]);
 
-  train = await Train.create({ number: '1002', name: 'Meghna Runner', type: 'Express' });
-  coach = await Coach.create({
+  train = await insertDoc(collections.trains, { number: '1002', name: 'Meghna Runner', type: 'Express' });
+  coach = await insertDoc(collections.coaches, {
     trainId: train._id,
     coachCode: 'A',
     classCode: 'SHOVAN',
@@ -101,7 +97,7 @@ async function setup(seatCount = 10) {
   seatDocs = [];
   for (let i = 1; i <= seatCount; i += 1) {
     seatDocs.push(
-      await Seat.create({
+      await insertDoc(collections.seats, {
         coachId: coach._id,
         seatNumber: `A${i}`,
         position: i % 2 === 1 ? 'WINDOW' : 'AISLE',
@@ -113,8 +109,8 @@ async function setup(seatCount = 10) {
 
 async function makeTrip({ serviceDate = '2026-12-10', status = 'SCHEDULED' } = {}) {
   const base = Date.now() + 3 * 24 * 60 * 60 * 1000;
-  return Trip.create({
-    routeId: new mongoose.Types.ObjectId(),
+  return insertDoc(collections.trips, {
+    routeId: newId(),
     trainId: train._id,
     serviceDate,
     originDepartureAt: new Date(base),
@@ -132,7 +128,7 @@ async function makeTrip({ serviceDate = '2026-12-10', status = 'SCHEDULED' } = {
 
 async function makeBooking(trip, { classCode = 'SHOVAN', boardSeq = 0, alightSeq = 3, passengers = 1, ...overrides } = {}) {
   pnrSeq += 1;
-  return Booking.create({
+  return insertDoc(collections.bookings, {
     pnr: `RTB-${String(pnrSeq).padStart(6, '0')}`,
     tripId: trip._id,
     routeId: trip.routeId,
@@ -152,6 +148,8 @@ async function makeBooking(trip, { classCode = 'SHOVAN', boardSeq = 0, alightSeq
     farePerPassenger: 450,
     totalFare: 450 * passengers,
     phone: '01712345678',
+    // Mongoose used to default this — holdSeats only accepts PENDING_PAYMENT.
+    status: 'PENDING_PAYMENT',
     ...overrides,
   });
 }
@@ -194,7 +192,7 @@ async function hold(trip, booking, boardSeq, alightSeq, { count = 1, ttlMs, acto
 
 /** Active reservations whose segment sets intersect — must always be empty. */
 async function findOverlap(tripId) {
-  const rows = await SeatReservation.find({ tripId, active: true }).lean();
+  const rows = await collections.seatReservations.find({ tripId, active: true }).toArray();
   const overlaps = [];
   for (let i = 0; i < rows.length; i += 1) {
     for (let j = i + 1; j < rows.length; j += 1) {
@@ -215,7 +213,7 @@ async function testIndexExists() {
   SECTION('0. The overlap-lock index exists exactly as specified');
   await setup(10);
 
-  const indexes = await SeatReservation.collection.indexes();
+  const indexes = await collections.seatReservations.indexes();
   const lock = indexes.find(
     (ix) => ix.key?.tripId === 1 && ix.key?.seatId === 1 && ix.key?.segments === 1,
   );
@@ -254,12 +252,12 @@ async function testDirectIndexEnforcement() {
   });
 
   const b1 = await makeBooking(trip);
-  await SeatReservation.create(rowFor(b1, trip._id, seatDocs[0], [0, 1, 2]));
+  await insertDoc(collections.seatReservations, rowFor(b1, trip._id, seatDocs[0], [0, 1, 2]));
 
   const dupCode = async (segments) => {
     const b = await makeBooking(trip);
     try {
-      await SeatReservation.create(rowFor(b, trip._id, seatDocs[0], segments));
+      await insertDoc(collections.seatReservations, rowFor(b, trip._id, seatDocs[0], segments));
       return null;
     } catch (err) {
       return err.code;
@@ -276,8 +274,8 @@ async function testDirectIndexEnforcement() {
   const b3 = await makeBooking(trip);
   let disjointOk = true;
   try {
-    await SeatReservation.create(rowFor(b2, trip._id, seatDocs[1], [0]));
-    await SeatReservation.create(rowFor(b3, trip._id, seatDocs[1], [1, 2]));
+    await insertDoc(collections.seatReservations, rowFor(b2, trip._id, seatDocs[1], [0]));
+    await insertDoc(collections.seatReservations, rowFor(b3, trip._id, seatDocs[1], [1, 2]));
   } catch {
     disjointOk = false;
   }
@@ -288,18 +286,18 @@ async function testDirectIndexEnforcement() {
   const b4 = await makeBooking(trip2);
   let crossTripOk = true;
   try {
-    await SeatReservation.create(rowFor(b4, trip2._id, seatDocs[0], [0, 1, 2]));
+    await insertDoc(collections.seatReservations, rowFor(b4, trip2._id, seatDocs[0], [0, 1, 2]));
   } catch {
     crossTripOk = false;
   }
   check('same seat, different trip → allowed (inventory is trip-scoped)', crossTripOk);
 
   // Deactivating a row drops it out of the partial index.
-  await SeatReservation.updateOne({ bookingId: b1._id }, { $set: { active: false } });
+  await collections.seatReservations.updateOne({ bookingId: b1._id }, { $set: { active: false } });
   const b5 = await makeBooking(trip);
   let reinsertOk = true;
   try {
-    await SeatReservation.create(rowFor(b5, trip._id, seatDocs[0], [0, 1, 2]));
+    await insertDoc(collections.seatReservations, rowFor(b5, trip._id, seatDocs[0], [0, 1, 2]));
   } catch {
     reinsertOk = false;
   }
@@ -332,7 +330,7 @@ async function testConcurrentOverlap() {
     lost.map((r) => `${r.reason?.statusCode}:${r.reason?.message}`).join(' | '),
   );
 
-  const stored = await SeatReservation.countDocuments({ tripId: trip._id, active: true });
+  const stored = await collections.seatReservations.countDocuments({ tripId: trip._id, active: true });
   check('exactly 1 active reservation row exists', stored === 1, `rows=${stored}`);
 
   const overlaps = await findOverlap(trip._id);
@@ -374,10 +372,10 @@ async function testConcurrentOverlapMultiPassenger() {
   const winner = results[0].status === 'fulfilled' ? b1 : b2;
   const loser = results[0].status === 'fulfilled' ? b2 : b1;
 
-  const winnerRows = await SeatReservation.countDocuments({ bookingId: winner._id, active: true });
+  const winnerRows = await collections.seatReservations.countDocuments({ bookingId: winner._id, active: true });
   check('winner holds exactly 2 seats', winnerRows === 2, `rows=${winnerRows}`);
 
-  const loserRows = await SeatReservation.countDocuments({ bookingId: loser._id });
+  const loserRows = await collections.seatReservations.countDocuments({ bookingId: loser._id });
   check('loser left ZERO seats behind (transaction rolled back)', loserRows === 0, `rows=${loserRows}`);
 
   const { availableSeats } = await counts(trip, 0, 3);
@@ -400,7 +398,7 @@ async function testDisjointSegmentsShareSeat() {
   await holdOn(trip, b1, 0, 1, [seatId]);
   await holdOn(trip, b2, 1, 3, [seatId]);
 
-  const rows = await SeatReservation.find({ tripId: trip._id, active: true });
+  const rows = await collections.seatReservations.find({ tripId: trip._id, active: true }).toArray();
   check('both holds succeeded on the SAME single seat', rows.length === 2 && rows.every((r) => String(r.seatId) === String(seatId)), `rows=${rows.length}`);
   check(
     'they occupy disjoint segments',
@@ -457,7 +455,7 @@ async function testConcurrentFullRoute() {
   const won = results.filter((r) => r.status === 'fulfilled');
   const lost = results.filter((r) => r.status === 'rejected');
   const overlaps = await findOverlap(trip._id);
-  const active = await SeatReservation.countDocuments({ tripId: trip._id, active: true });
+  const active = await collections.seatReservations.countDocuments({ tripId: trip._id, active: true });
 
   check('NO overlapping reservation was created', overlaps.length === 0, JSON.stringify(overlaps));
   check('active rows equals number of winners', active === won.length, `active=${active}, won=${won.length}`);
@@ -491,13 +489,13 @@ async function testHoldExpiry() {
   let c = await counts(trip, 0, 3);
   check('lapsed hold already excluded from availability (accurate reads)', c.availableSeats === 10, `available=${c.availableSeats}`);
 
-  const stillIndexed = await SeatReservation.countDocuments({ tripId: trip._id, active: true });
+  const stillIndexed = await collections.seatReservations.countDocuments({ tripId: trip._id, active: true });
   check('lapsed hold is still in the unique index (active: true)', stillIndexed === 1, `rows=${stillIndexed}`);
 
   const { expired } = await sweepExpiredHolds();
   check('sweep freed exactly 1 seat', expired === 1, `expired=${expired}`);
 
-  const row = await SeatReservation.findOne({ bookingId: b1._id });
+  const row = await collections.seatReservations.findOne({ bookingId: b1._id });
   check('row flipped to EXPIRED', row.status === 'EXPIRED', `status=${row.status}`);
   check('row active flag is false (dropped out of the unique index)', row.active === false);
 
@@ -519,7 +517,7 @@ async function testLazyReclaimUnderContention() {
   const seat = seatDocs[0];
 
   // A hold that died while the app was down — no sweep has run yet.
-  await SeatReservation.create({
+  await insertDoc(collections.seatReservations, {
     tripId: trip._id,
     seatId: seat._id,
     coachId: coach._id,
@@ -537,7 +535,7 @@ async function testLazyReclaimUnderContention() {
     expiresAt: new Date(Date.now() - 60_000),
   });
 
-  const before = await SeatReservation.countDocuments({ tripId: trip._id, active: true });
+  const before = await collections.seatReservations.countDocuments({ tripId: trip._id, active: true });
   check('stale hold is still indexed (active: true)', before === 1, `rows=${before}`);
 
   // The availability read already treats it as free, so the service picks that
@@ -545,10 +543,10 @@ async function testLazyReclaimUnderContention() {
   const code = await statusOf(() => hold(trip, b2, 0, 3));
   check('new booking still succeeded despite the stale index entry', code === null, `got ${code}`);
 
-  const stale = await SeatReservation.findOne({ bookingId: b1._id });
+  const stale = await collections.seatReservations.findOne({ bookingId: b1._id });
   check('stale hold was reclaimed to EXPIRED during the retry', stale.status === 'EXPIRED' && stale.active === false, `status=${stale.status}, active=${stale.active}`);
 
-  const fresh = await SeatReservation.findOne({ bookingId: b2._id });
+  const fresh = await collections.seatReservations.findOne({ bookingId: b2._id });
   check('the new hold is active on that seat', fresh.active === true && String(fresh.seatId) === String(seat._id));
 
   const overlaps = await findOverlap(trip._id);
@@ -560,12 +558,12 @@ async function testOwnership() {
   await setup(10);
 
   const trip = await makeTrip();
-  const userId = new mongoose.Types.ObjectId();
+  const userId = newId();
   const booking = await makeBooking(trip, { userId });
   await hold(trip, booking, 0, 3);
 
   const owner = { userId: String(userId), phone: '01712345678', role: 'user' };
-  const wrongUser = { userId: String(new mongoose.Types.ObjectId()), role: 'user' };
+  const wrongUser = { userId: String(newId()), role: 'user' };
   const wrongPhone = { phone: '01899999999', role: 'user' };
 
   check('the booking owner passes the gate', (await statusOf(() => assertBookingOwnership(booking, owner))) === null);
@@ -582,7 +580,7 @@ async function testOwnership() {
   check('releaseHolds refuses a non-owner with 403', (await statusOf(() => releaseHolds(booking._id, { actor: wrongUser }))) === 403);
   check('releaseHolds refuses a wrong phone with 403', (await statusOf(() => releaseHolds(booking._id, { actor: wrongPhone }))) === 403);
 
-  const stillHeld = await SeatReservation.countDocuments({ bookingId: booking._id, active: true });
+  const stillHeld = await collections.seatReservations.countDocuments({ bookingId: booking._id, active: true });
   check('seat is still held after the refused releases', stillHeld === 1, `rows=${stillHeld}`);
 
   const { released } = await releaseHolds(booking._id, { actor: owner });
@@ -622,11 +620,11 @@ async function testValidation() {
     ['alightSeq past the last stop rejected', { boardSeq: 0, alightSeq: 4 }, 400],
     ['non-integer boardSeq rejected', { boardSeq: 0.5, alightSeq: 3 }, 400],
     ['malformed tripId rejected', { tripId: 'not-an-id' }, 400],
-    ['unknown tripId rejected', { tripId: String(new mongoose.Types.ObjectId()) }, 404],
+    ['unknown tripId rejected', { tripId: String(newId()) }, 404],
     ['malformed bookingId rejected', { bookingId: 'nope' }, 400],
-    ['unknown bookingId rejected', { bookingId: String(new mongoose.Types.ObjectId()) }, 404],
+    ['unknown bookingId rejected', { bookingId: String(newId()) }, 404],
     ['malformed seatId rejected', { seats: [{ seatId: 'zzz', passengerIndex: 0 }] }, 400],
-    ['unknown seatId rejected', { seats: [{ seatId: new mongoose.Types.ObjectId(), passengerIndex: 0 }] }, 400],
+    ['unknown seatId rejected', { seats: [{ seatId: newId(), passengerIndex: 0 }] }, 400],
   ];
 
   for (const [name, override, expected] of cases) {
@@ -634,13 +632,13 @@ async function testValidation() {
     check(`${name} → ${expected}`, code === expected, `got ${code}`);
   }
 
-  const stray = await SeatReservation.countDocuments({});
+  const stray = await collections.seatReservations.countDocuments({});
   check('failed validations wrote no reservation rows', stray === 0, `rows=${stray}`);
 
   // A seat on a different train is not this trip's inventory.
-  const otherTrain = await Train.create({ number: '7001', name: 'Other Train', type: 'Express' });
-  const otherCoach = await Coach.create({ trainId: otherTrain._id, coachCode: 'Z', classCode: 'SHOVAN', seatCount: 1, sortOrder: 1 });
-  const foreignSeat = await Seat.create({ coachId: otherCoach._id, seatNumber: 'Z1', sortOrder: 1 });
+  const otherTrain = await insertDoc(collections.trains, { number: '7001', name: 'Other Train', type: 'Express' });
+  const otherCoach = await insertDoc(collections.coaches, { trainId: otherTrain._id, coachCode: 'Z', classCode: 'SHOVAN', seatCount: 1, sortOrder: 1 });
+  const foreignSeat = await insertDoc(collections.seats, { coachId: otherCoach._id, seatNumber: 'Z1', sortOrder: 1 });
   check('seat on another train rejected', (await statusOf(() => holdSeats({ ...base, seats: [{ seatId: foreignSeat._id, passengerIndex: 0 }] }))) === 400);
 
   // Booking-state guards.
@@ -649,11 +647,11 @@ async function testValidation() {
   check('booking belonging to another trip rejected', (await statusOf(() => holdSeats({ ...base, bookingId: foreignBooking._id }))) === 400);
 
   const paidBooking = await makeBooking(trip);
-  await Booking.updateOne({ _id: paidBooking._id }, { $set: { status: 'BOOKED' } });
+  await collections.bookings.updateOne({ _id: paidBooking._id }, { $set: { status: 'BOOKED' } });
   check('already-paid booking cannot hold more seats', (await statusOf(() => holdSeats({ ...base, bookingId: paidBooking._id }))) === 400);
 
   const expiredBooking = await makeBooking(trip);
-  await Booking.updateOne({ _id: expiredBooking._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+  await collections.bookings.updateOne({ _id: expiredBooking._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
   check('booking past its payment deadline cannot hold seats', (await statusOf(() => holdSeats({ ...base, bookingId: expiredBooking._id }))) === 400);
 
   check('releaseHolds with a mismatched actor is refused', (await statusOf(() => releaseHolds(booking._id, { actor: { phone: '01899999999' } }))) === 403);
@@ -667,7 +665,7 @@ async function testValidation() {
   check('availability on a cancelled trip reports no classes', cancelledAvail.classes.length === 0, JSON.stringify(cancelledAvail.classes));
 
   // Availability guards.
-  check('availability on an unknown trip 404s', (await statusOf(() => getAvailability({ tripId: String(new mongoose.Types.ObjectId()), boardSeq: 0, alightSeq: 3, classCode: 'SHOVAN' }))) === 404);
+  check('availability on an unknown trip 404s', (await statusOf(() => getAvailability({ tripId: String(newId()), boardSeq: 0, alightSeq: 3, classCode: 'SHOVAN' }))) === 404);
   check('availability on a malformed trip 400s', (await statusOf(() => getAvailability({ tripId: 'nope', boardSeq: 0, alightSeq: 3, classCode: 'SHOVAN' }))) === 400);
   check('availability with impossible geometry 400s', (await statusOf(() => getAvailability({ tripId: trip._id, boardSeq: 3, alightSeq: 1, classCode: 'SHOVAN' }))) === 400);
   check('availability with alightSeq past the last stop 400s', (await statusOf(() => getAvailability({ tripId: trip._id, boardSeq: 0, alightSeq: 99, classCode: 'SHOVAN' }))) === 400);
@@ -686,7 +684,7 @@ async function testConfirmAndExpire() {
   await setup(10);
 
   const trip = await makeTrip();
-  const userId = new mongoose.Types.ObjectId();
+  const userId = newId();
   const confirmed = await makeBooking(trip, { userId });
   const actor = { userId: String(userId) };
 
@@ -695,7 +693,7 @@ async function testConfirmAndExpire() {
   const { confirmed: flipped } = await confirmHolds(confirmed._id, { actor });
   check('confirmHolds flipped the held row', flipped === 1, `confirmed=${flipped}`);
 
-  const row = await SeatReservation.findOne({ bookingId: confirmed._id });
+  const row = await collections.seatReservations.findOne({ bookingId: confirmed._id });
   check('row is CONFIRMED', row.status === 'CONFIRMED', `status=${row.status}`);
   check('confirmed row keeps active:true (still guarded by the unique index)', row.active === true);
   check('confirmed row has no expiry', row.expiresAt === null);
@@ -707,7 +705,7 @@ async function testConfirmAndExpire() {
   check('confirmHolds is idempotent', again.confirmed === 0, `confirmed=${again.confirmed}`);
 
   check('confirmHolds with no actor is refused with 401', (await statusOf(() => confirmHolds(confirmed._id))) === 401);
-  check('confirmHolds refuses a non-owner with 403', (await statusOf(() => confirmHolds(confirmed._id, { actor: { userId: String(new mongoose.Types.ObjectId()) } }))) === 403);
+  check('confirmHolds refuses a non-owner with 403', (await statusOf(() => confirmHolds(confirmed._id, { actor: { userId: String(newId()) } }))) === 403);
 
   // A pending booking's seats return to the pool via expireHoldsForBooking.
   const pending = await makeBooking(trip);
@@ -783,17 +781,8 @@ async function main() {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     console.log(`Replica set ready: ${replSet.getUri()}`);
 
-    await mongoose.connect(replSet.getUri());
+    await connectTestDatabase(replSet.getUri());
     await setup(10);
-
-    await Promise.all([
-      Train.syncIndexes(),
-      Coach.syncIndexes(),
-      Seat.syncIndexes(),
-      Trip.syncIndexes(),
-      Booking.syncIndexes(),
-      SeatReservation.syncIndexes(),
-    ]);
     console.log('Indexes synced.');
 
     await testIndexExists();
@@ -816,7 +805,7 @@ async function main() {
     console.error('\nTest harness crashed:', err);
     process.exitCode = 1;
   } finally {
-    await mongoose.disconnect().catch(() => {});
+    await disconnectTestDatabase().catch(() => {});
     if (replSet) await replSet.stop().catch(() => {});
     process.exit(process.exitCode ?? (failed === 0 ? 0 : 1));
   }

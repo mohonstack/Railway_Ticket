@@ -15,13 +15,11 @@
  * `days` and `stops` are NOT train fields — they live on the route
  * (ARCHITECTURE §2), so this service ignores them if a client sends them.
  */
-import { Coach, Seat, Trip } from '../../models/index.js';
-import { Train } from './model.js';
+import { collections } from '../../models/index.js';
+import { CLASS_CODES } from '../../models/coach.js';
+import { exists, insertDoc, insertDocs, setPatch } from '../../utils/documents.js';
 import { badRequest, conflict, notFound } from '../../utils/httpError.js';
 
-// Mirrors Coach.classCode enum (DATABASE.md §3.4) and the client's
-// CLASS_OPTIONS — one row per class, no duplicates.
-const CLASS_CODES = ['AC_SITTING', 'SNIGDHA', 'SHOVAN'];
 const CLASS_PREFIX = { AC_SITTING: 'AC', SNIGDHA: 'SN', SHOVAN: 'SH' };
 const TYPE_VALUES = ['Express', 'Intercity', 'Special'];
 const NUMBER_RE = /^[A-Z0-9]{2,10}$/;
@@ -80,7 +78,10 @@ function normalizeClasses(raw) {
 
 /** Group a train's coaches back into the class rows the UI displays. */
 async function classesOf(trainId) {
-  const coaches = await Coach.find({ trainId }).sort({ sortOrder: 1 }).lean();
+  const coaches = await collections.coaches
+    .find({ trainId })
+    .sort({ sortOrder: 1 })
+    .toArray();
   const classes = [];
   for (const c of coaches) {
     let group = classes.find((g) => g.classCode === c.classCode);
@@ -124,34 +125,42 @@ async function generateLayout(trainId, classes) {
         coachCode: `${prefix}${j}`,
         classCode: row.classCode,
         seatCount: row.seatsPerCoach,
+        features: {},
         sortOrder,
       });
       sortOrder += 1;
     }
   }
-  const coaches = await Coach.insertMany(coachDocs);
+  const coaches = await insertDocs(collections.coaches, coachDocs);
 
   const seatDocs = [];
   for (const coach of coaches) {
     for (let s = 1; s <= coach.seatCount; s += 1) {
-      seatDocs.push({ coachId: coach._id, seatNumber: String(s), sortOrder: s });
+      seatDocs.push({
+        coachId: coach._id,
+        seatNumber: String(s),
+        position: 'MIDDLE',
+        sortOrder: s,
+      });
     }
   }
-  if (seatDocs.length > 0) await Seat.insertMany(seatDocs);
+  await insertDocs(collections.seats, seatDocs);
 }
 
 /** Remove a train's layout (seats first, then coaches). */
 async function clearLayout(trainId) {
-  const coaches = await Coach.find({ trainId }).select('_id').lean();
+  const coaches = await collections.coaches
+    .find({ trainId }, { projection: { _id: 1 } })
+    .toArray();
   if (coaches.length > 0) {
-    await Seat.deleteMany({ coachId: { $in: coaches.map((c) => c._id) } });
-    await Coach.deleteMany({ trainId });
+    await collections.seats.deleteMany({ coachId: { $in: coaches.map((c) => c._id) } });
   }
+  await collections.coaches.deleteMany({ trainId });
 }
 
 /** GET /admin/trains — every train with its class layout joined in. */
 export async function listTrains() {
-  const trains = await Train.find().sort({ number: 1 }).lean();
+  const trains = await collections.trains.find().sort({ number: 1 }).toArray();
   const result = [];
   for (const train of trains) {
     result.push(publicTrain(train, await classesOf(train._id)));
@@ -166,18 +175,18 @@ export async function createTrain(body = {}) {
   const type = validateType(body.type);
   const classes = normalizeClasses(body.classes);
 
-  const existing = await Train.findOne({ number });
+  const existing = await collections.trains.findOne({ number });
   if (existing) throw conflict(`Train ${number} already exists.`);
 
   let train = null;
   try {
-    train = await Train.create({ number, name, type, active: true });
+    train = await insertDoc(collections.trains, { number, name, type, active: true });
     await generateLayout(train._id, classes);
   } catch (err) {
     // Best-effort rollback — never leave orphan coaches behind.
     if (train) {
       await clearLayout(train._id).catch(() => {});
-      await Train.deleteOne({ _id: train._id }).catch(() => {});
+      await collections.trains.deleteOne({ _id: train._id }).catch(() => {});
     }
     if (err?.code === 11000) throw conflict(`Train ${number} already exists.`);
     throw err;
@@ -198,7 +207,7 @@ export async function updateTrain(rawNumber, body = {}) {
     }
   }
 
-  const train = await Train.findOne({ number });
+  const train = await collections.trains.findOne({ number });
   if (!train) throw notFound(`Train ${number} not found.`);
 
   const hasName = body.name !== undefined;
@@ -209,11 +218,12 @@ export async function updateTrain(rawNumber, body = {}) {
     throw badRequest('Nothing to update — provide name, type, active and/or classes.');
   }
 
-  if (hasName) train.name = validateName(body.name);
-  if (hasType) train.type = validateType(body.type);
+  const patch = {};
+  if (hasName) patch.name = validateName(body.name);
+  if (hasType) patch.type = validateType(body.type);
   if (hasActive) {
     if (typeof body.active !== 'boolean') throw badRequest('active must be true or false.');
-    train.active = body.active;
+    patch.active = body.active;
   }
 
   let nextClasses = null;
@@ -221,7 +231,7 @@ export async function updateTrain(rawNumber, body = {}) {
     nextClasses = normalizeClasses(body.classes);
     const current = await classesOf(train._id);
     if (!sameLayout(current, nextClasses)) {
-      const hasTrips = await Trip.exists({ trainId: train._id });
+      const hasTrips = await exists(collections.trips, { trainId: train._id });
       if (hasTrips) {
         throw conflict(
           `Train ${number} has scheduled trips — its coach layout cannot be changed. Deactivate it instead.`,
@@ -232,25 +242,28 @@ export async function updateTrain(rawNumber, body = {}) {
     }
   }
 
-  await train.save();
+  const updated = { ...train, ...patch };
+  if (Object.keys(patch).length > 0) {
+    await collections.trains.updateOne({ _id: train._id }, { $set: setPatch(patch) });
+  }
 
   if (nextClasses) {
     await clearLayout(train._id);
     await generateLayout(train._id, nextClasses);
-    return publicTrain(train, nextClasses);
+    return publicTrain(updated, nextClasses);
   }
 
-  return publicTrain(train, await classesOf(train._id));
+  return publicTrain(updated, await classesOf(train._id));
 }
 
 /** DELETE /admin/trains/:number — 409 while any trip references it. */
 export async function deleteTrain(rawNumber) {
   const number = normalizeNumber(rawNumber);
 
-  const train = await Train.findOne({ number });
+  const train = await collections.trains.findOne({ number });
   if (!train) throw notFound(`Train ${number} not found.`);
 
-  const hasTrips = await Trip.exists({ trainId: train._id });
+  const hasTrips = await exists(collections.trips, { trainId: train._id });
   if (hasTrips) {
     throw conflict(
       `Train ${number} has scheduled trips and cannot be deleted. Deactivate it instead.`,
@@ -258,6 +271,6 @@ export async function deleteTrain(rawNumber) {
   }
 
   await clearLayout(train._id);
-  await Train.deleteOne({ _id: train._id });
+  await collections.trains.deleteOne({ _id: train._id });
   return { number };
 }

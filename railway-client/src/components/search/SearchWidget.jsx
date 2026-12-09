@@ -72,7 +72,7 @@ export default function SearchWidget({ values, onChange, replace = false, childr
       ref={formRef}
       noValidate
       onSubmit={handleSubmit}
-      className="panel panel-tight space-y-4"
+      className="panel panel-tight space-y-4 border-primary/20 bg-white text-base-content shadow-xl shadow-emerald-950/10"
       aria-busy={loading}
     >
       {stationsError && (
@@ -107,7 +107,7 @@ export default function SearchWidget({ values, onChange, replace = false, childr
           <button
             type="button"
             onClick={swap}
-            className="btn btn-circle btn-sm btn-outline"
+            className="btn btn-circle btn-sm border-primary/30 bg-emerald-50 text-primary hover:border-primary hover:bg-primary hover:text-white"
             aria-label="Swap departure and arrival stations"
             title="Swap stations"
           >
@@ -156,7 +156,7 @@ export default function SearchWidget({ values, onChange, replace = false, childr
         <div className="w-full md:mt-6 md:w-auto">
           <button
             type="submit"
-            className="btn btn-primary w-full md:w-auto"
+            className="btn btn-primary w-full border-0 bg-gradient-to-r from-primary to-accent text-white shadow-md shadow-primary/25 hover:brightness-105 md:w-auto"
             disabled={loading}
             aria-describedby={loading ? loadingId : undefined}
           >

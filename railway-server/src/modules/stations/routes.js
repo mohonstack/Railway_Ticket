@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { requireAdmin } from '../../middleware/auth.js';
-import { Station } from './model.js';
+import { collections } from '../../models/index.js';
 import { createStation, deleteStation, updateStation } from './service.js';
 
 export const stationsRouter = Router();
@@ -17,10 +17,10 @@ export const stationsRouter = Router();
  * `active`, timestamps).
  */
 stationsRouter.get('/', (req, res, next) => {
-  Station.find({ active: true })
+  collections.stations
+    .find({ active: true }, { projection: { _id: 0, code: 1, name: 1, city: 1 } })
     .sort({ name: 1, code: 1 })
-    .select({ _id: 0, code: 1, name: 1, city: 1 })
-    .lean()
+    .toArray()
     .then((stations) => res.json({ stations }))
     .catch(next);
 });

@@ -7,11 +7,11 @@ export const healthRouter = Router();
  * GET /api/health
  *
  * Readiness-style check: 200 when the API can reach MongoDB, 503 otherwise.
- * The DB state is read live from Mongoose, so this doubles as the proof that
- * the database connection works.
+ * The database is pinged live (cached for a second), so this doubles as the
+ * proof that the connection actually works — not just that it once did.
  */
-healthRouter.get('/', (req, res) => {
-  const connected = isDbConnected();
+healthRouter.get('/', async (_req, res) => {
+  const connected = await isDbConnected();
 
   res.status(connected ? 200 : 503).json({
     status: connected ? 'ok' : 'unavailable',

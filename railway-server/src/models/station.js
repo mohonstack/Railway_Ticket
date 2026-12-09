@@ -1,17 +1,16 @@
-import mongoose from 'mongoose';
-
 /**
  * A physical station. `code` is the public business key used by search,
  * routes, and bookings (docs/DATABASE.md §3.2).
+ *
+ * With the official driver there is no schema object: a model is the
+ * collection name plus the indexes it depends on (applied at startup by
+ * `config/db.js`), and any shared constants the services validate against.
  */
-const stationSchema = new mongoose.Schema(
-  {
-    code: { type: String, required: true, unique: true, uppercase: true, trim: true },
-    name: { type: String, required: true, trim: true },
-    city: { type: String, required: true, trim: true },
-    active: { type: Boolean, default: true },
-  },
-  { timestamps: true, collection: 'stations' },
-);
-
-export const Station = mongoose.models.Station ?? mongoose.model('Station', stationSchema);
+export const stationModel = {
+  name: 'stations',
+  indexes: [
+    // `code` is the business key handed to routes, trips and bookings —
+    // a duplicate would make it ambiguous (DATABASE.md §3.2).
+    { key: { code: 1 }, options: { unique: true } },
+  ],
+};

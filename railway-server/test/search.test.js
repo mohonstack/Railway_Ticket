@@ -1,6 +1,6 @@
 /**
  * Search API test — boots the real server against an in-memory MongoDB,
- * seeds stations/routes/trips through the Mongoose models, then exercises
+ * seeds stations/routes/trips through the driver collections, then exercises
  * the public search endpoint over HTTP:
  *
  *   1. Required indexes exist (trip date+station search, unique business keys)
@@ -13,17 +13,14 @@
  *
  * Run: node test/search.test.js   (or: npm test from railway-server/)
  */
+import './helpers/env.js';
 import { spawn } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 
-import { Station } from '../src/modules/stations/model.js';
-import { Train } from '../src/modules/trains/model.js';
-import { Route } from '../src/modules/routes/model.js';
-import { Trip } from '../src/modules/trips/model.js';
-import { Coach } from '../src/modules/coaches/model.js';
+import { connectTestDatabase, disconnectTestDatabase, collections } from './helpers/db.js';
+import { insertDocs } from '../src/utils/documents.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 4311;
@@ -111,37 +108,37 @@ function snapshot(stops, origin) {
 }
 
 async function seed({ today, tomorrow, afterTomorrow }) {
-  await Station.insertMany([
-    { code: 'DHK', name: 'Dhaka', city: 'Dhaka' },
-    { code: 'TNG', name: 'Tongi', city: 'Dhaka' },
-    { code: 'AKH', name: 'Akhaura', city: 'Brahmanbaria' },
-    { code: 'CTG', name: 'Chattogram', city: 'Chattogram' },
-    { code: 'RJH', name: 'Rajshahi', city: 'Rajshahi' },
+  await insertDocs(collections.stations, [
+    { code: 'DHK', name: 'Dhaka', city: 'Dhaka', active: true },
+    { code: 'TNG', name: 'Tongi', city: 'Dhaka', active: true },
+    { code: 'AKH', name: 'Akhaura', city: 'Brahmanbaria', active: true },
+    { code: 'CTG', name: 'Chattogram', city: 'Chattogram', active: true },
+    { code: 'RJH', name: 'Rajshahi', city: 'Rajshahi', active: true },
     { code: 'ZZZ', name: 'Ghost Town', city: 'Ghost', active: false },
   ]);
 
-  const [trainA, trainB, trainC] = await Train.insertMany([
-    { number: '1002', name: 'Meghna Runner', type: 'Express' },
+  const [trainA, trainB, trainC] = await insertDocs(collections.trains, [
+    { number: '1002', name: 'Meghna Runner', type: 'Express', active: true },
     { number: '1004', name: 'Coastal Arrow', type: 'Intercity', active: false },
-    { number: '1006', name: 'Capital Express', type: 'Express' },
+    { number: '1006', name: 'Capital Express', type: 'Express', active: true },
   ]);
 
-  await Coach.insertMany([
+  await insertDocs(collections.coaches, [
     { trainId: trainA._id, coachCode: 'A', classCode: 'SHOVAN', seatCount: 72, sortOrder: 1 },
     { trainId: trainA._id, coachCode: 'B', classCode: 'SNIGDHA', seatCount: 40, sortOrder: 2 },
     { trainId: trainA._id, coachCode: 'C', classCode: 'AC_SITTING', seatCount: 24, sortOrder: 3 },
     { trainId: trainC._id, coachCode: 'A', classCode: 'SHOVAN', seatCount: 48, sortOrder: 1 },
   ]);
 
-  const [routeA, routeB, routeD, routeE] = await Route.insertMany([
-    { code: 'DHK-CTG', name: 'Dhaka – Chattogram Corridor', originDepartureTime: '06:30', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_DHK_CTG },
-    { code: 'CTG-DHK', name: 'Chattogram – Dhaka Corridor', originDepartureTime: '07:00', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_CTG_DHK },
+  const [routeA, routeB, routeD, routeE] = await insertDocs(collections.routes, [
+    { code: 'DHK-CTG', name: 'Dhaka – Chattogram Corridor', originDepartureTime: '06:30', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_DHK_CTG, active: true },
+    { code: 'CTG-DHK', name: 'Chattogram – Dhaka Corridor', originDepartureTime: '07:00', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_CTG_DHK, active: true },
     { code: 'DHK-AKH', name: 'Dhaka – Akhaura Direct', originDepartureTime: '08:00', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_DHK_AKH, active: false },
-    { code: 'DHK-CTGX', name: 'Dhaka – Chattogram Nonstop', originDepartureTime: '22:00', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_DHK_CTG_NONSTOP },
+    { code: 'DHK-CTGX', name: 'Dhaka – Chattogram Nonstop', originDepartureTime: '22:00', operatingDays: [0, 1, 2, 3, 4, 5, 6], stops: STOPS_DHK_CTG_NONSTOP, active: true },
   ]);
 
   const now = Date.now();
-  await Trip.insertMany([
+  await insertDocs(collections.trips, [
     // T1 — tomorrow's flagship: DHK→CTG on train 1002 (departs 06:30 Dhaka).
     { routeId: routeA._id, trainId: trainA._id, serviceDate: tomorrow,
       originDepartureAt: atDhaka(tomorrow, '06:30'), status: 'SCHEDULED',
@@ -190,13 +187,14 @@ async function main() {
   console.log('\n=== Booting server against in-memory MongoDB ===');
   const mongod = await MongoMemoryServer.create();
   const uri = mongod.getUri();
-  await mongoose.connect(uri);
+  // Opens the app's own connection (the same one `collections.*` reads
+  // through) and applies every index — the ones section 1 asserts on.
+  await connectTestDatabase(uri);
 
   await seed({ today, tomorrow, afterTomorrow });
-  await Promise.all([Station.init(), Train.init(), Route.init(), Trip.init(), Coach.init()]);
 
   console.log('\n=== 1. Indexes ===');
-  const tripIndexes = await Trip.collection.listIndexes().toArray();
+  const tripIndexes = await collections.trips.indexes();
   check(
     'trips: {serviceDate, stops.stationCode} search index exists',
     tripIndexes.some((ix) => ix.key.serviceDate === 1 && ix.key['stops.stationCode'] === 1),
@@ -208,12 +206,12 @@ async function main() {
       (ix) => ix.key.routeId === 1 && ix.key.serviceDate === 1 && ix.key.trainId === 1 && ix.unique === true,
     ),
   );
-  const stationIndexes = await Station.collection.listIndexes().toArray();
+  const stationIndexes = await collections.stations.indexes();
   check(
     'stations: unique code index exists',
     stationIndexes.some((ix) => ix.key.code === 1 && ix.unique === true),
   );
-  const trainIndexes = await Train.collection.listIndexes().toArray();
+  const trainIndexes = await collections.trains.indexes();
   check(
     'trains: unique number index exists',
     trainIndexes.some((ix) => ix.key.number === 1 && ix.unique === true),
@@ -361,7 +359,7 @@ async function main() {
     server.kill('SIGTERM');
     await sleep(1500);
     if (!server.killed) server.kill('SIGKILL');
-    await mongoose.disconnect().catch(() => {});
+    await disconnectTestDatabase().catch(() => {});
     try {
       await mongod.stop();
     } catch {

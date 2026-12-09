@@ -8,10 +8,11 @@
  * Every route in `routes.js` sits behind `requireAdmin` — the UI guard in
  * `railway-client/src/app/admin/layout.jsx` is cosmetic (ARCHITECTURE §7).
  */
-import { Booking, Station, Train, Route, Trip, User } from '../../models/index.js';
+import { collections } from '../../models/index.js';
+import { BOOKING_STATUSES } from '../../models/booking.js';
 import { badRequest } from '../../utils/httpError.js';
+import { toObjectId } from '../../utils/ids.js';
 
-const BOOKING_STATUSES = ['PENDING_PAYMENT', 'BOOKED', 'EXPIRED', 'CANCELLED', 'REFUNDED'];
 const DEFAULT_LIST_LIMIT = 200;
 const MAX_LIST_LIMIT = 500;
 
@@ -28,33 +29,37 @@ function todayString() {
 export async function stats() {
   const [stations, trains, routes, upcomingTrips, bookings, passengersAgg, users, revenueAgg] =
     await Promise.all([
-      Station.countDocuments(),
-      Train.countDocuments(),
-      Route.countDocuments(),
-      Trip.countDocuments({ status: 'SCHEDULED', serviceDate: { $gte: todayString() } }),
-      Booking.countDocuments(),
-      Booking.aggregate([
-        { $match: { status: 'BOOKED' } },
-        { $group: { _id: null, n: { $sum: { $size: '$passengers' } } } },
-      ]),
-      User.countDocuments(),
-      Booking.aggregate([
-        {
-          $group: {
-            _id: null,
-            booked: { $sum: { $cond: [{ $eq: ['$status', 'BOOKED'] }, '$totalFare', 0] } },
-            refunded: {
-              $sum: {
-                $cond: [
-                  { $eq: ['$status', 'REFUNDED'] },
-                  { $ifNull: ['$refundAmount', 0] },
-                  0,
-                ],
+      collections.stations.countDocuments(),
+      collections.trains.countDocuments(),
+      collections.routes.countDocuments(),
+      collections.trips.countDocuments({ status: 'SCHEDULED', serviceDate: { $gte: todayString() } }),
+      collections.bookings.countDocuments(),
+      collections.bookings
+        .aggregate([
+          { $match: { status: 'BOOKED' } },
+          { $group: { _id: null, n: { $sum: { $size: '$passengers' } } } },
+        ])
+        .toArray(),
+      collections.users.countDocuments(),
+      collections.bookings
+        .aggregate([
+          {
+            $group: {
+              _id: null,
+              booked: { $sum: { $cond: [{ $eq: ['$status', 'BOOKED'] }, '$totalFare', 0] } },
+              refunded: {
+                $sum: {
+                  $cond: [
+                    { $eq: ['$status', 'REFUNDED'] },
+                    { $ifNull: ['$refundAmount', 0] },
+                    0,
+                  ],
+                },
               },
             },
           },
-        },
-      ]),
+        ])
+        .toArray(),
     ]);
 
   const passengers = passengersAgg[0]?.n ?? 0;
@@ -82,19 +87,24 @@ export async function listBookings({ status, limit } = {}) {
       : DEFAULT_LIST_LIMIT;
 
   const filter = status ? { status } : {};
-  const rows = await Booking.find(filter)
+  const rows = await collections.bookings
+    .find(filter)
     .sort({ createdAt: -1 })
     .limit(capped)
-    .lean();
+    .toArray();
 
-  const tripIds = [...new Set(rows.map((b) => String(b.tripId)))];
-  const trips = await Trip.find({ _id: { $in: tripIds } })
-    .select('trainId serviceDate')
-    .lean();
-  const trainIds = [...new Set(trips.map((t) => String(t.trainId)))];
-  const trains = await Train.find({ _id: { $in: trainIds } })
-    .select('number name')
-    .lean();
+  // Joined ids are hex strings in the documents — the driver needs real
+  // ObjectIds to match (search/service.js does the same).
+  const tripIds = [...new Set(rows.map((b) => String(b.tripId)))].map((id) => toObjectId(id, 'Trip id'));
+  const trips = await collections.trips.find(
+    { _id: { $in: tripIds } },
+    { projection: { trainId: 1, serviceDate: 1 } },
+  ).toArray();
+  const trainIds = [...new Set(trips.map((t) => String(t.trainId)))].map((id) => toObjectId(id, 'Train id'));
+  const trains = await collections.trains.find(
+    { _id: { $in: trainIds } },
+    { projection: { number: 1, name: 1 } },
+  ).toArray();
 
   const tripById = new Map(trips.map((t) => [String(t._id), t]));
   const trainById = new Map(trains.map((t) => [String(t._id), t]));
@@ -120,4 +130,3 @@ export async function listBookings({ status, limit } = {}) {
     }),
   };
 }
-

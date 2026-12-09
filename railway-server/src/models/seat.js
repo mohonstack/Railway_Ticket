@@ -1,16 +1,11 @@
-import mongoose from 'mongoose';
-
 /** A physical seat inside a coach (docs/DATABASE.md §3.5). */
-const seatSchema = new mongoose.Schema(
-  {
-    coachId: { type: mongoose.Schema.Types.ObjectId, ref: 'Coach', required: true },
-    seatNumber: { type: String, required: true, trim: true },
-    position: { type: String, enum: ['WINDOW', 'AISLE', 'MIDDLE'], default: 'MIDDLE' },
-    sortOrder: { type: Number, default: 0 },
-  },
-  { timestamps: true, collection: 'seats' },
-);
+export const seatModel = {
+  name: 'seats',
+  indexes: [
+    // Seat numbers are unique inside a coach (DATABASE.md §4).
+    { key: { coachId: 1, seatNumber: 1 }, options: { unique: true } },
+  ],
+};
 
-seatSchema.index({ coachId: 1, seatNumber: 1 }, { unique: true });
-
-export const Seat = mongoose.models.Seat ?? mongoose.model('Seat', seatSchema);
+/** Seat placement is display data only — bookings never select a seat. */
+export const SEAT_POSITIONS = ['WINDOW', 'AISLE', 'MIDDLE'];

@@ -21,21 +21,23 @@
  * can span ONE transaction (DATABASE §8); with an external session the
  * caller owns commit/abort and conflicts are thrown immediately.
  */
-import mongoose from 'mongoose';
-import { Booking, Coach, Seat, SeatReservation, Trip } from '../../models/index.js';
+import { ObjectId } from 'mongodb';
+import { collections } from '../../models/index.js';
+import { CLASS_CODES } from '../../models/coach.js';
+import { MAX_PASSENGERS as BR_MAX_PASSENGERS } from '../../models/booking.js';
 import { logger } from '../../utils/logger.js';
+import { insertDoc } from '../../utils/documents.js';
 import { badRequest, conflict, forbidden, notFound, unauthorized } from '../../utils/httpError.js';
+import { getClient } from '../../config/db.js';
 
 /** Hold deadline — BR-011 / DATABASE §6 (15 minutes). */
 export const HOLD_TTL_MS = 15 * 60 * 1000;
 
 /** BR-005 — one booking holds at most 4 seats. */
-export const MAX_PASSENGERS = 4;
+export const MAX_PASSENGERS = BR_MAX_PASSENGERS;
 
 /** Bounded retry for transient conflicts — SRS EC-007. */
 const MAX_HOLD_ATTEMPTS = 5;
-
-const CLASS_CODES = ['AC_SITTING', 'SNIGDHA', 'SHOVAN'];
 
 const SEATS_TAKEN_MSG =
   'Those seats were just taken for part of this journey. Please try another train or class.';
@@ -55,18 +57,18 @@ export function buildSegments(boardSeq, alightSeq, stopsLength) {
   return Array.from({ length: alightSeq - boardSeq }, (_, i) => boardSeq + i);
 }
 
+/** Mongoose used to cast these for us; a malformed id is a 400. */
 function toObjectId(value, label) {
-  try {
-    return new mongoose.Types.ObjectId(String(value));
-  } catch {
-    throw badRequest(`Invalid ${label} id.`);
-  }
+  const text = String(value ?? '');
+  if (value instanceof ObjectId) return value;
+  if (ObjectId.isValid(text) && String(new ObjectId(text)) === text) return new ObjectId(text);
+  throw badRequest(`Invalid ${label} id.`);
 }
 
 /** A malformed trip id is a 400; a well-formed unknown one is a 404. */
 async function loadTrip(tripId) {
   const id = toObjectId(tripId, 'trip');
-  const trip = await Trip.findById(id);
+  const trip = await collections.trips.findOne({ _id: id });
   if (!trip) throw notFound('Trip not found.');
   return trip;
 }
@@ -78,9 +80,10 @@ async function loadTrip(tripId) {
  */
 async function loadBooking(bookingId, session) {
   const id = toObjectId(bookingId, 'booking');
-  const query = Booking.findById(id);
-  if (session) query.session(session);
-  const booking = await query;
+  const booking = await collections.bookings.findOne(
+    { _id: id },
+    session ? { session } : {},
+  );
   if (!booking) throw notFound('Booking not found.');
   return booking;
 }
@@ -94,14 +97,6 @@ const isTransient = (err) =>
   err?.code === 112 || // WriteConflict
   Boolean(err?.errorLabels?.includes?.('TransientTransactionError'));
 
-async function startSession() {
-  if (typeof mongoose.startSession === 'function') return mongoose.startSession();
-  const conn = mongoose.connection;
-  if (typeof conn?.startSession === 'function') return conn.startSession();
-  if (conn?.db?.client?.startSession) return conn.db.client.startSession();
-  throw new Error('No MongoDB connection available for transactions.');
-}
-
 /**
  * Run `fn(session)` in a transaction. With an external session the caller
  * owns commit/abort (composition mode, DATABASE §8); otherwise this helper
@@ -109,7 +104,7 @@ async function startSession() {
  */
 async function inTransaction(fn, externalSession) {
   if (externalSession) return fn(externalSession);
-  const session = await startSession();
+  const session = await getClient().startSession();
   try {
     session.startTransaction();
     const result = await fn(session);
@@ -136,14 +131,17 @@ async function inTransaction(fn, externalSession) {
  * forever.
  */
 async function inspectConflicts({ tripId, seatIds, segments, bookingId, now = new Date() }) {
-  const conflicts = await SeatReservation.find({
-    tripId,
-    active: true,
-    seatId: { $in: seatIds },
-    segments: { $in: segments },
-  })
-    .select('status expiresAt bookingId')
-    .lean();
+  const conflicts = await collections.seatReservations
+    .find(
+      {
+        tripId,
+        active: true,
+        seatId: { $in: seatIds },
+        segments: { $in: segments },
+      },
+      { projection: { status: 1, expiresAt: 1, bookingId: 1 } },
+    )
+    .toArray();
 
   let ownFresh = false;
   let otherFresh = false;
@@ -161,9 +159,9 @@ async function inspectConflicts({ tripId, seatIds, segments, bookingId, now = ne
       continue;
     }
 
-    const res = await SeatReservation.updateOne(
+    const res = await collections.seatReservations.updateOne(
       { _id: row._id, status: 'HELD', active: true, expiresAt: { $lt: now } },
-      { $set: { status: 'EXPIRED', active: false } },
+      { $set: { status: 'EXPIRED', active: false, updatedAt: new Date() } },
     );
     if (res.modifiedCount === 1) reclaimed += 1;
   }
@@ -211,28 +209,33 @@ export async function getAvailability({ tripId, boardSeq, alightSeq, classCode }
     throw badRequest(`Unknown classCode "${classCode}".`);
   }
 
-  const coaches = await Coach.find({
-    trainId: trip.trainId,
-    ...(classCode ? { classCode } : {}),
-  })
+  const coaches = await collections.coaches
+    .find({
+      trainId: trip.trainId,
+      ...(classCode ? { classCode } : {}),
+    })
     .sort({ sortOrder: 1 })
-    .lean();
+    .toArray();
   if (coaches.length === 0) {
     return { tripId: trip._id, boardSeq, alightSeq, segments, classes: [] };
   }
 
-  const seats = await Seat.find({ coachId: { $in: coaches.map((c) => c._id) } })
+  const seats = await collections.seats
+    .find({ coachId: { $in: coaches.map((c) => c._id) } })
     .sort({ sortOrder: 1 })
-    .lean();
+    .toArray();
 
-  const conflicts = await SeatReservation.find({
-    tripId: trip._id,
-    active: true,
-    segments: { $in: segments },
-    $or: [{ status: { $ne: 'HELD' } }, { expiresAt: { $gt: new Date() } }],
-  })
-    .select('seatId')
-    .lean();
+  const conflicts = await collections.seatReservations
+    .find(
+      {
+        tripId: trip._id,
+        active: true,
+        segments: { $in: segments },
+        $or: [{ status: { $ne: 'HELD' } }, { expiresAt: { $gt: new Date() } }],
+      },
+      { projection: { seatId: 1 } },
+    )
+    .toArray();
   const taken = new Set(conflicts.map((r) => String(r.seatId)));
 
   const coachById = new Map(coaches.map((c) => [String(c._id), c]));
@@ -358,12 +361,14 @@ export async function holdSeats(
 
   // Seat sanity: every seat must exist and belong to this trip's train.
   const seatIds = seats.map((s) => toObjectId(s.seatId, 'seat'));
-  const seatDocs = await Seat.find({ _id: { $in: seatIds } }).lean();
+  const seatDocs = await collections.seats.find({ _id: { $in: seatIds } }).toArray();
   if (seatDocs.length !== seatIds.length) {
     throw badRequest('One or more seats do not exist.');
   }
-  const coachIds = [...new Set(seatDocs.map((s) => String(s.coachId)))];
-  const coachDocs = await Coach.find({ _id: { $in: coachIds } }).lean();
+  // Dedup by hex string, then cast — the driver does not cast for us, and a
+  // Set of ObjectId instances would not dedup (each doc owns its own copy).
+  const coachIds = [...new Set(seatDocs.map((s) => String(s.coachId)))].map((id) => toObjectId(id, 'coach'));
+  const coachDocs = await collections.coaches.find({ _id: { $in: coachIds } }).toArray();
   if (coachDocs.length !== coachIds.length) {
     throw badRequest('One or more seats have no coach.');
   }
@@ -403,7 +408,10 @@ export async function holdSeats(
       const held = await inTransaction(async (session) => {
         // Re-read the booking in this snapshot: it may have changed between
         // the checks above and the insert (cancellation, expiry, payment).
-        const fresh = await Booking.findById(booking._id).session(session);
+        const fresh = await collections.bookings.findOne(
+          { _id: booking._id },
+          { session },
+        );
         if (!fresh) throw notFound('Booking not found.');
         if (fresh.status !== 'PENDING_PAYMENT') {
           throw badRequest(`Booking is ${fresh.status} and cannot hold seats.`);
@@ -411,13 +419,14 @@ export async function holdSeats(
         if (fresh.expiresAt && fresh.expiresAt.getTime() < Date.now()) {
           throw badRequest('The payment hold for this booking has expired.');
         }
-        // Sequential saves keep driver-level duplicate-key errors intact
+        // Sequential inserts keep driver-level duplicate-key errors intact
         // (code 11000 + keyPattern); any throw aborts the whole transaction,
         // so a half-filled group never leaks rows (all-or-nothing).
+        const inserted = [];
         for (const row of rows) {
-          await new SeatReservation(row).save({ session });
+          inserted.push(await insertDoc(collections.seatReservations, row, { session }));
         }
-        return rows;
+        return inserted;
       }, externalSession);
 
       return {
@@ -469,9 +478,9 @@ export async function confirmHolds(bookingId, { session, actor } = {}) {
   const booking = await loadBooking(bookingId);
   assertBookingOwnership(booking, actor);
   return inTransaction(async (s) => {
-    const res = await SeatReservation.updateMany(
+    const res = await collections.seatReservations.updateMany(
       { bookingId: booking._id, status: 'HELD', active: true },
-      { $set: { status: 'CONFIRMED', expiresAt: null } },
+      { $set: { status: 'CONFIRMED', expiresAt: null, updatedAt: new Date() } },
       { session: s },
     );
     return { confirmed: res.modifiedCount };
@@ -488,9 +497,9 @@ export async function releaseHolds(bookingId, { session, actor } = {}) {
   const booking = await loadBooking(bookingId);
   assertBookingOwnership(booking, actor);
   return inTransaction(async (s) => {
-    const res = await SeatReservation.updateMany(
+    const res = await collections.seatReservations.updateMany(
       { bookingId: booking._id, active: true },
-      { $set: { status: 'RELEASED', active: false, expiresAt: null } },
+      { $set: { status: 'RELEASED', active: false, expiresAt: null, updatedAt: new Date() } },
       { session: s },
     );
     return { released: res.modifiedCount };
@@ -506,11 +515,11 @@ export async function releaseHolds(bookingId, { session, actor } = {}) {
  * Returns `{ released }`; composes via an external session like the rest.
  */
 export async function releaseSeatsForTrip(tripId, { session } = {}) {
-  if (!mongoose.isValidObjectId(tripId)) throw badRequest('Invalid trip id.');
+  const id = toObjectId(tripId, 'trip');
   return inTransaction(async (s) => {
-    const res = await SeatReservation.updateMany(
-      { tripId, active: true },
-      { $set: { status: 'RELEASED', active: false, expiresAt: null } },
+    const res = await collections.seatReservations.updateMany(
+      { tripId: id, active: true },
+      { $set: { status: 'RELEASED', active: false, expiresAt: null, updatedAt: new Date() } },
       { session: s },
     );
     return { released: res.modifiedCount };
@@ -528,9 +537,9 @@ export async function expireHoldsForBooking(bookingId, { session, actor } = {}) 
   const booking = await loadBooking(bookingId);
   assertBookingOwnership(booking, actor);
   return inTransaction(async (s) => {
-    const res = await SeatReservation.updateMany(
+    const res = await collections.seatReservations.updateMany(
       { bookingId: booking._id, status: 'HELD', active: true },
-      { $set: { status: 'EXPIRED', active: false } },
+      { $set: { status: 'EXPIRED', active: false, updatedAt: new Date() } },
       { session: s },
     );
     return { expired: res.modifiedCount };
@@ -544,9 +553,9 @@ export async function expireHoldsForBooking(bookingId, { session, actor } = {}) 
  * transaction is needed (independent rows). Returns `{ expired }`.
  */
 export async function sweepExpiredHolds({ now = new Date() } = {}) {
-  const res = await SeatReservation.updateMany(
+  const res = await collections.seatReservations.updateMany(
     { status: 'HELD', active: true, expiresAt: { $lt: now } },
-    { $set: { status: 'EXPIRED', active: false } },
+    { $set: { status: 'EXPIRED', active: false, updatedAt: new Date() } },
   );
   if (res.modifiedCount > 0) {
     logger.warn(`[inventory] sweep expired ${res.modifiedCount} stale hold(s)`);

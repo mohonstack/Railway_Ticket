@@ -14,7 +14,7 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function bootstrap() {
   try {
-    await connectDatabase('rallway-server', env.mongodbUri);
+    await connectDatabase();
   } catch (err) {
     logger.error('Startup aborted — could not connect to MongoDB.');
     logger.error(`  ${err.message}`);

@@ -19,16 +19,10 @@
  */
 import './helpers/env.js';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
 import http from 'node:http';
 
-import { Train } from '../src/models/train.js';
-import { Coach } from '../src/models/coach.js';
-import { Seat } from '../src/models/seat.js';
-import { Trip } from '../src/models/trip.js';
-import { Booking } from '../src/models/booking.js';
-import { Payment } from '../src/models/payment.js';
-import { SeatReservation } from '../src/models/seatReservation.js';
+import { connectTestDatabase, disconnectTestDatabase, collections, getDb } from './helpers/db.js';
+import { insertDoc, insertDocs, setPatch, exists, newId } from '../src/utils/documents.js';
 
 import { createApp } from '../src/app.js';
 import { signAuthToken } from '../src/middleware/auth.js';
@@ -77,7 +71,7 @@ const tokenFor = (actor) =>
 
 const USER_TOKEN = tokenFor(ACTOR);
 // Admins are seeded users too, so their token carries a subject id.
-const ADMIN_TOKEN = tokenFor({ userId: new mongoose.Types.ObjectId(), role: 'admin' });
+const ADMIN_TOKEN = tokenFor({ userId: newId(), role: 'admin' });
 
 /* ────────────────────────── HTTP harness ────────────────────────── */
 
@@ -141,17 +135,17 @@ const STOPS = [
 async function setup(seatCount = 20) {
   pnrSeq = 0;
   await Promise.all([
-    Train.deleteMany({}),
-    Coach.deleteMany({}),
-    Seat.deleteMany({}),
-    Trip.deleteMany({}),
-    Booking.deleteMany({}),
-    Payment.deleteMany({}),
-    SeatReservation.deleteMany({}),
+    collections.trains.deleteMany({}),
+    collections.coaches.deleteMany({}),
+    collections.seats.deleteMany({}),
+    collections.trips.deleteMany({}),
+    collections.bookings.deleteMany({}),
+    collections.payments.deleteMany({}),
+    collections.seatReservations.deleteMany({}),
   ]);
 
-  train = await Train.create({ number: '1002', name: 'Meghna Runner', type: 'Express' });
-  coach = await Coach.create({
+  train = await insertDoc(collections.trains, { number: '1002', name: 'Meghna Runner', type: 'Express' });
+  coach = await insertDoc(collections.coaches, {
     trainId: train._id,
     coachCode: 'A',
     classCode: 'SHOVAN',
@@ -162,7 +156,7 @@ async function setup(seatCount = 20) {
   seatDocs = [];
   for (let i = 1; i <= seatCount; i += 1) {
     seatDocs.push(
-      await Seat.create({
+      await insertDoc(collections.seats, {
         coachId: coach._id,
         seatNumber: `A${i}`,
         position: i % 2 === 1 ? 'WINDOW' : 'AISLE',
@@ -174,8 +168,8 @@ async function setup(seatCount = 20) {
 
 async function makeTrip({ serviceDate = '2026-12-20' } = {}) {
   const base = Date.now() + 5 * 24 * 60 * 60 * 1000;
-  return Trip.create({
-    routeId: new mongoose.Types.ObjectId(),
+  return insertDoc(collections.trips, {
+    routeId: newId(),
     trainId: train._id,
     serviceDate,
     originDepartureAt: new Date(base),
@@ -201,7 +195,7 @@ async function makePendingBooking(
   { passengers = 2, expiresAt = null, phone = PHONE, status = 'PENDING_PAYMENT', ...overrides } = {},
 ) {
   pnrSeq += 1;
-  const booking = await Booking.create({
+  const booking = await insertDoc(collections.bookings, {
     pnr: `RTB-P${String(pnrSeq).padStart(5, '0')}`,
     tripId: trip._id,
     routeId: trip.routeId,
@@ -221,6 +215,9 @@ async function makePendingBooking(
     farePerPassenger: 450,
     totalFare: 450 * passengers,
     phone,
+    // The schema used to default this; the inventory engine and the payment
+    // gate both filter on it, so it is written explicitly.
+    status: 'PENDING_PAYMENT',
     ...overrides,
   });
 
@@ -246,14 +243,14 @@ async function makePendingBooking(
   const patch = {};
   patch.expiresAt = expiresAt ?? new Date(Date.now() + 15 * 60_000);
   if (status !== 'PENDING_PAYMENT') patch.status = status;
-  await Booking.updateOne({ _id: booking._id }, { $set: patch });
+  await collections.bookings.updateOne({ _id: booking._id }, { $set: setPatch(patch) });
   Object.assign(booking, patch);
   return booking;
 }
 
-const reservationsOf = (bookingId) => SeatReservation.find({ bookingId }).lean();
-const reloadBooking = (id) => Booking.findById(id).lean();
-const reloadPayment = (id) => Payment.findById(id).lean();
+const reservationsOf = (bookingId) => collections.seatReservations.find({ bookingId }).toArray();
+const reloadBooking = (id) => collections.bookings.findOne({ _id: id });
+const reloadPayment = (id) => collections.payments.findOne({ _id: id });
 
 /** Count of reservations in a given state. */
 async function reservationCounts(bookingId) {
@@ -287,20 +284,39 @@ async function testProviderIsSandboxMock() {
 
 async function testNoCardDataStored() {
   SECTION('10. No card details are accepted or stored');
-  const paths = Object.keys(Payment.schema.paths);
+  // The Mongoose schema layer no longer exists, so the model is asserted
+  // where it now lives: in the document the REAL service persists. The
+  // request deliberately carries card-shaped fields — none of them may be
+  // accepted, and none may reach the database.
+  const trip = await makeTrip();
+  const booking = await makePendingBooking(trip, { passengers: 1 });
+  await api(`/bookings/${booking.pnr}/pay`, {
+    method: 'POST',
+    token: USER_TOKEN,
+    body: {
+      method: 'bkash_test',
+      cardNumber: '4111111111111111',
+      cvv: '123',
+      expiry: '12/30',
+      pin: '0000',
+      nid: '19901234567890123',
+    },
+  });
+  const stored = await collections.payments.findOne({ bookingId: booking._id });
+  const paths = Object.keys(stored ?? {});
 
   check('payment model exists', paths.length > 0);
   for (const forbidden of ['cardNumber', 'pan', 'cvv', 'cvc', 'expiry', 'card', 'pin', 'nid']) {
     check(`schema has no "${forbidden}" field`, !paths.includes(forbidden), paths.join(','));
   }
-  check('method is an enum of test tokens only', Array.isArray(Payment.schema.paths.method.enumValues));
+  check('method is an enum of test tokens only', Array.isArray(PAYMENT_METHODS));
   check(
     'method enum is exactly bkash_test, card_test',
-    Payment.schema.paths.method.enumValues.join(',') === 'bkash_test,card_test',
-    Payment.schema.paths.method.enumValues.join(','),
+    PAYMENT_METHODS.join(',') === 'bkash_test,card_test',
+    PAYMENT_METHODS.join(','),
   );
 
-  const indexes = await Payment.collection.indexes();
+  const indexes = await collections.payments.indexes();
   check(
     'bookingId is unique — one payment per booking (DATABASE §3.9)',
     Boolean(indexes.find((ix) => ix.key?.bookingId === 1 && ix.unique)),
@@ -326,7 +342,7 @@ async function testAuthGate() {
   });
   check('garbage token → 401', badToken.status === 401, String(badToken.status));
 
-  const wrongUser = tokenFor({ userId: new mongoose.Types.ObjectId(), role: 'user' });
+  const wrongUser = tokenFor({ userId: newId(), role: 'user' });
   const forbidden = await api(`/bookings/${booking.pnr}/pay`, {
     method: 'POST',
     token: wrongUser,
@@ -362,7 +378,7 @@ async function testHappyPath() {
   check('booking links the payment', String(freshBooking.paymentId) === String(res.body.payment.id));
   check('booking hold deadline cleared', freshBooking.expiresAt === null);
 
-  const freshPayment = await reloadPayment((await Payment.findOne({ bookingId: booking._id }))._id);
+  const freshPayment = await reloadPayment((await collections.payments.findOne({ bookingId: booking._id }))._id);
   check('payment amount mirrors the booking total', freshPayment.amount === 1350, String(freshPayment.amount));
   check('payment currency is BDT', freshPayment.currency === 'BDT');
   check('paidAt recorded', freshPayment.paidAt instanceof Date);
@@ -398,8 +414,8 @@ async function testDuplicateConfirmation() {
   check('replay of the same key → 200, already settled', second.status === 200 && second.body?.alreadySettled === true, `${second.status}/${JSON.stringify(second.body)}`);
   check('replay reports the same outcome', second.body?.outcome === 'PAID');
 
-  let payment = await Payment.findOne({ bookingId: booking._id }).lean();
-  check('still exactly one payment document', (await Payment.countDocuments({ bookingId: booking._id })) === 1);
+  let payment = await collections.payments.findOne({ bookingId: booking._id });
+  check('still exactly one payment document', (await collections.payments.countDocuments({ bookingId: booking._id })) === 1);
   check('replay added no PAID attempt', payment.attempts.filter((a) => a.status === 'PAID').length === 1, JSON.stringify(payment.attempts));
 
   const countsA = await reservationCounts(booking._id);
@@ -447,7 +463,7 @@ async function testDuplicateConfirmation() {
 
   const racedBooking = await reloadBooking(racing._id);
   check('booking ended BOOKED', racedBooking.status === 'BOOKED', racedBooking.status);
-  const racedPayment = await Payment.findOne({ bookingId: racing._id }).lean();
+  const racedPayment = await collections.payments.findOne({ bookingId: racing._id });
   check('payment ended PAID', racedPayment.status === 'PAID', racedPayment.status);
   check('exactly one PAID attempt despite the race',
     racedPayment.attempts.filter((x) => x.status === 'PAID').length === 1,
@@ -489,7 +505,7 @@ async function testFailureAndRetry() {
   check('retry succeeds', retried.status === 200 && retried.body?.outcome === 'PAID', `${retried.status}/${retried.body?.outcome}`);
   check('booking now BOOKED', (await reloadBooking(booking._id)).status === 'BOOKED');
 
-  const payment = await Payment.findOne({ bookingId: booking._id }).lean();
+  const payment = await collections.payments.findOne({ bookingId: booking._id });
   check('audit trail keeps both attempts', payment.attempts.length === 2, JSON.stringify(payment.attempts));
   check('first attempt FAILED, second PAID',
     payment.attempts[0].status === 'FAILED' && payment.attempts[1].status === 'PAID',
@@ -515,7 +531,7 @@ async function testPendingAndWebhook() {
   const heldCounts = await reservationCounts(booking._id);
   check('seats still HELD while pending', heldCounts.held === 1, JSON.stringify(heldCounts));
 
-  const doc = await Payment.findOne({ bookingId: booking._id }).lean();
+  const doc = await collections.payments.findOne({ bookingId: booking._id });
   const providerRef = doc.providerRef;
   check('server stored the provider reference', typeof providerRef === 'string' && providerRef.startsWith('SANDBOX-'), providerRef);
 
@@ -554,7 +570,7 @@ async function testPendingAndWebhook() {
   // ── re-delivery is idempotent ──
   const redelivered = await postWebhook(settledBody, signature);
   check('re-delivered webhook → 200 duplicate', redelivered.status === 200 && redelivered.body?.duplicate === true, JSON.stringify(redelivered.body));
-  const afterRedelivery = await Payment.findOne({ bookingId: booking._id }).lean();
+  const afterRedelivery = await collections.payments.findOne({ bookingId: booking._id });
   check('re-delivery added no attempt', afterRedelivery.attempts.filter((a) => a.status === 'PAID').length === 1, JSON.stringify(afterRedelivery.attempts));
 
   // ── a signed payload that contradicts the provider is not believed ──
@@ -566,7 +582,7 @@ async function testPendingAndWebhook() {
     body: { method: 'bkash_test', simulation: 'failure' },
   });
   check('setup: decline recorded', declined.body?.outcome === 'FAILED');
-  const declinedDoc = await Payment.findOne({ bookingId: declinedBooking._id }).lean();
+  const declinedDoc = await collections.payments.findOne({ bookingId: declinedBooking._id });
   const { body: liarsBody, signature: liarsSig } = provider.buildWebhook({
     providerRef: declinedDoc.providerRef,
     status: 'PAID',
@@ -607,7 +623,7 @@ async function testPaymentTimeout() {
   const swept = await expireStalePayments({ now: later });
   check('stale attempt expires', swept.expired === 1, String(swept.expired));
 
-  const payment = await Payment.findOne({ bookingId: booking._id }).lean();
+  const payment = await collections.payments.findOne({ bookingId: booking._id });
   check('payment is FAILED with reason "payment timeout"', payment.status === 'FAILED' && payment.lastError === 'payment timeout', `${payment.status}/${payment.lastError}`);
   check('booking still PENDING_PAYMENT — hold is independent', (await reloadBooking(booking._id)).status === 'PENDING_PAYMENT');
   const counts = await reservationCounts(booking._id);
@@ -619,7 +635,7 @@ async function testPaymentTimeout() {
     body: { method: 'bkash_test' },
   });
   check('retry after timeout succeeds', retried.status === 200 && retried.body?.outcome === 'PAID', `${retried.status}/${retried.body?.outcome}`);
-  const audit = await Payment.findOne({ bookingId: booking._id }).lean();
+  const audit = await collections.payments.findOne({ bookingId: booking._id });
   check('audit shows PENDING → FAILED(timeout) → PAID',
     audit.attempts.map((a) => a.status).join(',') === 'PENDING,FAILED,PAID',
     JSON.stringify(audit.attempts.map((a) => a.status)));
@@ -644,7 +660,7 @@ async function testExpiredSeatHold() {
   check('booking flipped to EXPIRED', expired.status === 'EXPIRED', expired.status);
   const counts = await reservationCounts(booking._id);
   check('seats released (EXPIRED, inactive)', counts.expired === 2 && counts.held === 0, JSON.stringify(counts));
-  check('no payment document was written', (await Payment.countDocuments({ bookingId: booking._id })) === 0);
+  check('no payment document was written', (await collections.payments.countDocuments({ bookingId: booking._id })) === 0);
 
   const again = await api(`/bookings/${booking.pnr}/pay`, {
     method: 'POST',
@@ -710,10 +726,10 @@ async function testValidationAndEdgeCases() {
 
   // Departure within the 2-hour cutoff cannot be paid.
   const soonTrip = await makeTrip();
-  const stops = await Trip.findById(soonTrip._id).lean();
-  await Trip.updateOne(
+  const stops = await collections.trips.findOne({ _id: soonTrip._id });
+  await collections.trips.updateOne(
     { _id: soonTrip._id },
-    { $set: { 'stops.0.departureAt': new Date(Date.now() + 30 * 60_000) } },
+    { $set: setPatch({ 'stops.0.departureAt': new Date(Date.now() + 30 * 60_000) }) },
   );
   check('fixture trip loaded', Array.isArray(stops.stops));
   const cutoffBooking = await makePendingBooking(soonTrip, { passengers: 1 });
@@ -754,17 +770,9 @@ async function main() {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
     console.log(`Replica set ready: ${replSet.getUri()}`);
 
-    await mongoose.connect(replSet.getUri());
-
-    await Promise.all([
-      Train.syncIndexes(),
-      Coach.syncIndexes(),
-      Seat.syncIndexes(),
-      Trip.syncIndexes(),
-      Booking.syncIndexes(),
-      Payment.syncIndexes(),
-      SeatReservation.syncIndexes(),
-    ]);
+    // Opens the app's own connection (the same one `collections.*` reads
+    // through) and applies every index — no separate sync step needed.
+    await connectTestDatabase(replSet.getUri());
     console.log('Indexes synced.');
 
     server = http.createServer(createApp()).listen(0);
@@ -793,7 +801,7 @@ async function main() {
     process.exitCode = 1;
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve)).catch(() => {});
-    await mongoose.disconnect().catch(() => {});
+    await disconnectTestDatabase().catch(() => {});
     if (replSet) await replSet.stop().catch(() => {});
     process.exit(process.exitCode ?? (failed === 0 ? 0 : 1));
   }

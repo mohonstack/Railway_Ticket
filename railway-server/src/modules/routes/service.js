@@ -12,7 +12,8 @@
  * `stationName` is denormalized from the stations collection at write
  * time — the client never supplies it, so it can never go stale on create.
  */
-import { Route, Station, Trip } from '../../models/index.js';
+import { collections } from '../../models/index.js';
+import { exists, insertDoc, setPatch } from '../../utils/documents.js';
 import { badRequest, conflict, notFound } from '../../utils/httpError.js';
 
 const CODE_RE = /^[A-Z0-9]+(?:-[A-Z0-9]+)*$/;
@@ -53,7 +54,7 @@ function validateDays(raw) {
 
 /**
  * Validate stop rows and resolve each station's name from the stations
- * collection. Seq is assigned by array position (the schema demands
+ * collection. Seq is assigned by array position (a route's stops must have
  * `seq === index`), so the client never sends it.
  */
 async function normalizeStops(raw) {
@@ -67,9 +68,9 @@ async function normalizeStops(raw) {
   const codes = raw.map((s) =>
     typeof s?.stationCode === 'string' ? s.stationCode.trim().toUpperCase() : '',
   );
-  const stations = await Station.find({ code: { $in: [...new Set(codes)] } })
-    .select('code name')
-    .lean();
+  const stations = await collections.stations
+    .find({ code: { $in: [...new Set(codes)] } }, { projection: { code: 1, name: 1 } })
+    .toArray();
   const stationByCode = new Map(stations.map((s) => [s.code, s]));
 
   const stops = [];
@@ -165,10 +166,10 @@ function publicRoute(doc, trips = 0) {
 
 /** GET /admin/routes — every route with its stop list and trip count. */
 export async function listRoutes() {
-  const routes = await Route.find().sort({ code: 1 }).lean();
-  const counts = await Trip.aggregate([
-    { $group: { _id: '$routeId', n: { $sum: 1 } } },
-  ]);
+  const routes = await collections.routes.find().sort({ code: 1 }).toArray();
+  const counts = await collections.trips
+    .aggregate([{ $group: { _id: '$routeId', n: { $sum: 1 } } }])
+    .toArray();
   const countByRoute = new Map(counts.map((c) => [String(c._id), c.n]));
   return {
     routes: routes.map((r) => publicRoute(r, countByRoute.get(String(r._id)) ?? 0)),
@@ -184,7 +185,7 @@ export async function createRoute(body = {}) {
   const stops = await normalizeStops(body.stops);
 
   try {
-    const route = await Route.create({
+    const route = await insertDoc(collections.routes, {
       code,
       name,
       originDepartureTime,
@@ -208,7 +209,7 @@ export async function updateRoute(rawCode, body = {}) {
     }
   }
 
-  const route = await Route.findOne({ code });
+  const route = await collections.routes.findOne({ code });
   if (!route) throw notFound(`Route ${code} not found.`);
 
   const hasName = body.name !== undefined;
@@ -227,40 +228,44 @@ export async function updateRoute(rawCode, body = {}) {
 
   const daysChanging = hasDays && daysKey(nextDays) !== daysKey(route.operatingDays);
   const stopsChanging = hasStops && stopsKey(nextStops) !== stopsKey(route.stops);
-  if ((daysChanging || stopsChanging) && (await Trip.exists({ routeId: route._id }))) {
+  if ((daysChanging || stopsChanging) && (await exists(collections.trips, { routeId: route._id }))) {
     throw conflict(
       `Route ${code} has trips — its stops and operating days cannot be changed. Create a new route instead.`,
     );
   }
 
-  if (hasName) route.name = validateName(body.name);
-  if (hasTime) route.originDepartureTime = validateTime(body.originDepartureTime);
+  const patch = {};
+  if (hasName) patch.name = validateName(body.name);
+  if (hasTime) patch.originDepartureTime = validateTime(body.originDepartureTime);
   if (hasActive) {
     if (typeof body.active !== 'boolean') throw badRequest('active must be true or false.');
-    route.active = body.active;
+    patch.active = body.active;
   }
-  if (daysChanging) route.operatingDays = nextDays;
-  if (stopsChanging) route.stops = nextStops;
-  await route.save();
+  if (daysChanging) patch.operatingDays = nextDays;
+  if (stopsChanging) patch.stops = nextStops;
 
-  const trips = await Trip.countDocuments({ routeId: route._id });
-  return publicRoute(route, trips);
+  if (Object.keys(patch).length > 0) {
+    await collections.routes.updateOne({ _id: route._id }, { $set: setPatch(patch) });
+  }
+
+  const trips = await collections.trips.countDocuments({ routeId: route._id });
+  return publicRoute({ ...route, ...patch }, trips);
 }
 
 /** DELETE /admin/routes/:code — 409 while any trip references it. */
 export async function deleteRoute(rawCode) {
   const code = normalizeCode(rawCode);
 
-  const route = await Route.findOne({ code });
+  const route = await collections.routes.findOne({ code });
   if (!route) throw notFound(`Route ${code} not found.`);
 
-  const hasTrips = await Trip.exists({ routeId: route._id });
+  const hasTrips = await exists(collections.trips, { routeId: route._id });
   if (hasTrips) {
     throw conflict(
       `Route ${code} has trips and cannot be deleted. Deactivate it instead.`,
     );
   }
 
-  await Route.deleteOne({ _id: route._id });
+  await collections.routes.deleteOne({ _id: route._id });
   return { code };
 }
