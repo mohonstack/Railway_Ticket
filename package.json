@@ -9,8 +9,5 @@
     "lint": "npm --prefix railway-client run lint",
     "test": "npm --prefix railway-server test",
     "seed:admin": "npm --prefix railway-server run seed:admin"
-  },
-  "dependencies": {
-    "better-auth": "^1.7.30"
   }
 }
