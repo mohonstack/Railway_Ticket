@@ -1,0 +1,39 @@
+# Render Blueprint — the RailSathi Express API (railway-server).
+#
+# Deploy path: Render Dashboard → New → Blueprint → pick this repo.
+# Render reads this file, creates the web service, and prompts for the
+# `sync: false` values (MONGODB_URI) during setup. The remaining secrets
+# are generated automatically. The client deploys separately to Vercel
+# with NEXT_PUBLIC_API_URL pointed at this service's URL.
+services:
+  - type: web
+    name: railway-ticket-api
+    runtime: node
+    plan: free
+    rootDir: railway-server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Required by src/config/env.js in production — paste the Atlas
+      # connection string from railway-server/.env when prompted.
+      - key: MONGODB_URI
+        sync: false
+      # Secrets are generated per-service by Render (never committed).
+      - key: JWT_SECRET
+        generateValue: true
+      - key: BETTER_AUTH_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+      # Skip mongodb-memory-server's binary download — it is only used by
+      # the test suites, which never run on Render.
+      - key: MONGOMS_DISABLE_POSTINSTALL
+        value: "1"
+      # Comma-separated browser allowlist. Set/extend this to the Vercel
+      # origin after the client is deployed (Render dashboard → Env).
+      - key: CORS_ORIGIN
+        value: http://localhost:3000
