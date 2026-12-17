@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const targets = [
-  ['server', 'railway-server'],
-  ['client', 'railway-client'],
+  ['server', 'server'],
+  ['client', 'client'],
 ];
 
 let stopping = false;

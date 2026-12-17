@@ -20,7 +20,7 @@ This PRD defines the product scope, users, business rules, and acceptance criter
 
 ### 1.2 Scope
 
-A web application where travellers can search trains between two stations on a date, see fares and seat availability, book seats (1–4 passengers), complete a **simulated** payment, receive a PNR-based e-ticket, and cancel with a tiered refund — plus an admin console for managing the simulated railway data. Data is seeded locally; there are no external railway, payment, SMS, or identity integrations.
+A web application where travellers can search trains between two stations on a date, see fares and seat availability, book seats (1–4 passengers), complete payment (in-process mock sandbox or real SSLCommerz hosted checkout in sandbox), receive a PNR-based e-ticket, and cancel with a tiered refund — plus an admin console for managing the simulated railway data. Data is seeded locally; railway, SMS, and identity integrations are absent, and the only external payment dependency is SSLCommerz (sandbox by default, hosted page only — card data never touches this app).
 
 ### 1.3 References
 
@@ -39,7 +39,7 @@ Booking a train ticket in Bangladesh today means long counter queues or legacy w
 
 ### 2.2 Solution Summary
 
-One coherent flow — **Search → Select → Book → Pay (simulated) → Ticket → Manage** — with instant availability, a clear fare breakdown, PNR-based retrieval, and cancellation rules shown up front.
+One coherent flow — **Search → Select → Book → Pay (mock sandbox or SSLCommerz hosted checkout) → Ticket → Manage** — with instant availability, a clear fare breakdown, PNR-based retrieval, and cancellation rules shown up front.
 
 ### 2.3 Target Users
 
@@ -93,6 +93,7 @@ Responsive web application (English UI), modern desktop and mobile browsers. Not
 |---|:---:|:---:|:---:|
 | Search trains, view stations/fares/availability | ✅ | ✅ | ✅ |
 | Book (phone required) | ✅ | ✅ | ✅ |
+| Pay booking (PNR + matching phone, or signed-in owner/admin) | ✅ | ✅ | ✅ (any booking) |
 | View ticket via PNR + phone | ✅ | ✅ | ✅ (any booking) |
 | Cancel booking (PNR + phone) | ✅ | ✅ | ✅ (any booking) |
 | View own booking history | ❌ | ✅ | ✅ |
@@ -134,12 +135,13 @@ Detailed permission matrix with API-level enforcement: `SRS.md` §3.
 - **AC-5.1** While signed in, a booking is stored with my user id **and** the phone number.
 - **AC-5.2** The booking appears in "My bookings" immediately after creation.
 
-### US-006 — Pay (simulated)
-**As a** traveller, **I want** a payment step that behaves realistically, **so that** the ticket feels genuine — without real money.
-- **AC-6.1** The payment page offers test methods (bKash Test / Card Test) and shows the amount due.
-- **AC-6.2** On success, booking becomes `BOOKED`, payment `PAID`, and the user is taken to the ticket.
-- **AC-6.3** With "simulate failure" selected, payment is recorded `FAILED`, the booking stays payable, and a retry option is offered.
-- **AC-6.4** No real card/bank data is ever requested or accepted.
+### US-006 — Pay (mock sandbox or SSLCommerz hosted checkout)
+**As a** traveller, **I want** a payment step that behaves realistically, **so that** my ticket feels genuine — while keeping demo data safe.
+- **AC-6.1** The payment page adapts to the active provider (`GET /api/payments/config`): under `mock-sandbox` it offers test methods (bKash Test / Card Test) and a "Simulate failed payment" toggle; under `sslcommerz` it offers a single SSLCommerz option and redirects the browser to the hosted payment page (sandbox by default).
+- **AC-6.2** On verified success, booking becomes `BOOKED`, payment `PAID`, and the user lands on the server-confirmed success page `/payment/result?status=paid&pnr=…&phone=…` (mock and SSLCommerz) showing the booking summary and a **View / print e-ticket** action.
+- **AC-6.3** On a simulated or gateway failure, payment is recorded `FAILED`, the booking stays `PENDING_PAYMENT` (seats still held), and a retry option is offered; a validator outage leaves payment `PENDING` with an explanatory message.
+- **AC-6.4** Guest payment uses PNR + matching booking phone (the client carries `phone` to `/pay` and sends it with the payment request); signed-in owners/admins can pay with their token instead. Missing proof → 401, wrong phone → 403.
+- **AC-6.4** No card/bank data is ever requested or accepted by this app; under SSLCommerz card details are entered only on SSLCommerz's own hosted page, and settlement requires server-side validator API confirmation.
 
 ### US-007 — View and print the e-ticket
 **As a** traveller, **I want** a printable ticket, **so that** I can keep proof of booking.
@@ -184,7 +186,7 @@ Detailed permission matrix with API-level enforcement: `SRS.md` §3.
 | Search: From → To → Date with fares + availability | US-001, US-002 |
 | Station reference data (seeded) | FR-REF-001 |
 | Booking with 1–4 passengers, auto seat assignment, PNR | US-004, US-005 |
-| Simulated payment (test methods, test failure) | US-006 |
+| Payment via mock sandbox or SSLCommerz hosted checkout (sandbox-first; test methods, failure/retry) | US-006 |
 | E-ticket view + print | US-007 |
 | PNR + phone lookup | US-008 |
 | Cancellation with tiered refund | US-009 |
@@ -194,12 +196,12 @@ Detailed permission matrix with API-level enforcement: `SRS.md` §3.
 
 ### 6.2 Excluded / Postponed
 
-Round-trip search · real payment gateways (bKash/Nagad/SSLCommerz) · waitlist/RAC/quotas (ladies, senior) · clickable seat-map selection · Bangla localization · refunds to a real payment method · SMS/OTP/email notifications · NID/passport verification · live train tracking · chatbot · account management (password reset, profile) · reviews/loyalty · mobile apps · multi-language · real Bangladesh Railway data or API.
+Round-trip search · direct bKash/Nagad integrations · live SSLCommerz store credentials/production onboarding (sandbox-only by default) · waitlist/RAC/quotas (ladies, senior) · clickable seat-map selection · Bangla localization · refunds to a real payment method · SMS/OTP/email notifications · NID/passport verification · live train tracking · chatbot · account management (password reset, profile) · reviews/loyalty · mobile apps · multi-language · real Bangladesh Railway data or API.
 
 ### 6.3 Explicit Non-Goals
 
 - No claim of official accuracy: fares/timetables are fictional and loosely modelled at most.
-- No handling of real money or real personal identity data.
+- No handling of real money in the demo: SSLCommerz runs in sandbox unless live store credentials are explicitly configured via env, and refunds are recorded values only (never transferred).
 - No production hardening (HA, DR, compliance certifications).
 
 ---
@@ -221,7 +223,7 @@ Round-trip search · real payment gateways (bKash/Nagad/SSLCommerz) · waitlist/
 | BR-009 | Seat inventory is **trip-specific and segment-aware**; reservations are atomic; double-booking is impossible | [Approved] |
 | BR-010 | Seats are assigned automatically at booking; users never pick a seat | [Approved] |
 | BR-011 | Unpaid bookings hold seats for **15 minutes**, then expire and release seats | [Assumption] |
-| BR-012 | Payment is simulated: methods `bkash_test`/`card_test`; failure keeps the booking payable until hold expiry | [Approved] |
+| BR-012 | Payments run through a provider seam: mock sandbox (`bkash_test`/`card_test`, optional simulated failure) or SSLCommerz hosted checkout (sandbox default; settlement only after server-side validator confirmation). Failure keeps the booking payable until hold expiry | [Approved] |
 | BR-013 | Refund tiers by time before departure: **> 48 h → 90 %, > 12 h → 50 %, ≤ 12 h → 0 %** | [Approved] |
 | BR-014 | Cancellation allowed until departure time; refunds are recorded, not actually transferred | [Approved] / [Assumption] (no real rail) |
 | BR-015 | Booking state machine: `PENDING_PAYMENT → BOOKED → CANCELLED/REFUNDED`, plus `PENDING_PAYMENT → EXPIRED/CANCELLED`; illegal transitions rejected | [Approved] |
@@ -266,7 +268,7 @@ Full technical matrix (detection, HTTP status, system response) in `SRS.md` §7 
 | EC-006 | Class sold out at search time | "Sold out" badge; book action disabled |
 | EC-007 | Two travellers race for the last seat | Exactly one booking succeeds; the other gets "seats just taken — try another" |
 | EC-008 | Payment not completed within 15 minutes | Booking `EXPIRED`, seats released, user informed before paying |
-| EC-009 | Simulated payment failure | `FAILED` payment, booking still payable, retry offered |
+| EC-009 | Simulated or gateway payment failure / validator outage | `FAILED` payment (booking still payable, retry offered) for mock declines, init failures and invalid/fail/cancel callbacks; `PENDING` with explanation during a validator outage |
 | EC-010 | Pay/cancel on an already terminal booking | Rejected with current status ("already cancelled/paid") |
 | EC-011 | Invalid passenger data or > 4 passengers | Field-level errors; nothing reserved |
 | EC-012 | PNR does not exist | "Booking not found" (no data leakage) |
@@ -295,7 +297,7 @@ Full technical matrix (detection, HTTP status, system response) in `SRS.md` §7 
 | A-006 | English-only UI; one-way search only | Scope boundary, already agreed |
 | A-007 | Admin and demo accounts are created by the seed script (credentials in `README.md`) | Seeding procedure only |
 | A-008 | Portfolio-scale load (single-digit concurrent users) | NFR targets sized accordingly |
-| A-009 | Refunds are recorded values only — no money movement | Simulated gateway design |
+| A-009 | Refunds are recorded values only — no money movement back to the gateway | Provider-agnostic refund record |
 | A-010 | "Print ticket" = browser print of the ticket page (no PDF generation) | Feature stays CSS-only |
 | A-011 | Phone stored as free text (min 6 characters); no strict BD format validation | Lookup relies on exact match |
 | A-012 | No password reset / account recovery in MVP | Known gap; users rely on seeded accounts |
@@ -304,4 +306,4 @@ Full technical matrix (detection, HTTP status, system response) in `SRS.md` §7 
 
 ## 11. Future Releases
 
-Priority-ordered candidates beyond MVP: Bangla UI · seat-map selection · round-trip search · waitlist & quotas · age-based fares · real payment gateway behind the existing provider interface · OTP-based lookup · password reset · server-side idempotency keys · admin user management · live tracking.
+Priority-ordered candidates beyond MVP: Bangla UI · seat-map selection · round-trip search · waitlist & quotas · age-based fares · live SSLCommerz store credentials + production callback hardening · OTP-based lookup · password reset · server-side idempotency keys · admin user management · live tracking.

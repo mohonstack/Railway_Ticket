@@ -4,16 +4,16 @@ Binding constraints for agent sessions. **Read `docs/ARCHITECTURE.md` before add
 
 ## Project overview
 
-Portfolio project: **Railway Ticket Booking System for Bangladesh** — search → book (auto seat assignment) → simulated payment → printable e-ticket → tiered-refund cancel; plus auth and an admin dashboard (stats, trains, stations, routes, schedules, bookings, users). All timetable, fare, and seat-inventory data is **simulated**; this scope is implemented and tested.
+Portfolio project: **Railway Ticket Booking System for Bangladesh** — search → book (auto seat assignment) → pay (SSLCommerz hosted checkout in sandbox, or the simulated mock provider) → printable e-ticket → tiered-refund cancel; plus auth and an admin dashboard (stats, trains, stations, routes, schedules, bookings, users). All timetable, fare, and seat-inventory data is **simulated**; this scope is implemented and tested.
 
-- **Never** integrate real Bangladesh Railway APIs, real payment gateways (bKash/Nagad/SSLCommerz), NID verification, SMS/OTP, or email. Payment is a fake step that always succeeds (with a test-failure trigger).
+- **Payment gateways:** the only permitted real gateway is **SSLCommerz hosted checkout** (`PAYMENT_PROVIDER=sslcommerz`, sandbox-first; live only with explicit real credentials in env). The in-process **mock sandbox** (`PAYMENT_PROVIDER=mock-sandbox`: `bkash_test` / `card_test` + simulation) stays available and is what the default test suites use. **Never** integrate bKash/Nagad directly, collect or store card/bank data, or integrate real Bangladesh Railway APIs, NID verification, SMS/OTP, or email. Payment outcomes are confirmed server-side only (mock verify / signed mock webhook / SSLCommerz validator API).
 - Train names/fares/timetable may loosely mirror real BR routes but are **not official** — prefer fictional names when ambiguous.
-- **Do not expand scope without asking.** Postponed: round-trip search, real payments, waitlist/RAC/quotas, seat-map selection, Bangla i18n, refunds to original payment method, live tracking, chatbot.
+- **Do not expand scope without asking.** Postponed: round-trip search, live SSLCommerz store credentials / live mode, direct bKash/Nagad integrations, waitlist/RAC/quotas, seat-map selection, Bangla i18n, refunds to original payment method, live tracking, chatbot.
 
 ## Technology stack
 
-- Frontend: **Next.js (App Router) + React + Tailwind CSS + DaisyUI** — `railway-client/` (:3000)
-- Backend: **Express + Mongoose** — `railway-server/` (:4000); business logic lives here, never in Next.js route handlers
+- Frontend: **Next.js (App Router) + React + Tailwind CSS + DaisyUI** — `client/` (:3000)
+- Backend: **Express + Mongoose** — `server/` (:4000); business logic lives here, never in Next.js route handlers
 - Database: **MongoDB replica set** (transactions required)
 - One API process, one database, modular monolith, local dev only.
 
@@ -27,15 +27,17 @@ Portfolio project: **Railway Ticket Booking System for Bangladesh** — search �
 Railway_Ticket/
 ├── AGENTS.md · README.md
 ├── docs/               ARCHITECTURE (design truth) · DATABASE (persistence truth) · PRD · SRS · UI-UX
-├── railway-client/     Next.js frontend
-│   └── src/app/        route pages; admin/* = admin dashboard (layout.jsx = sidebar tabs)
+├── client/             Next.js frontend
+│   └── src/app/        route pages; `/pay` checkout + `/payment/result` gateway return page; admin/* = admin dashboard (layout.jsx = sidebar tabs)
 │       └── components/ui/   shared Alert/PageHeader/EmptyState/Skeleton/Chip/Table/ConfirmDialog/Field/FormPanel — reuse, never rebuild
+│       └── components/shadcn/  shadcn/ui JSX ports (button, card, table, dialog, …) — used by /dashboard, /login, /register; separate dir because Windows filenames are case-insensitive (`Alert.jsx` vs `alert.jsx`)
 │       └── lib/        api.js (fetch wrapper + session) · hooks.js (useFetch/useSession) · format.js
-└── railway-server/     Express API (modular monolith)
+└── server/             Express API (modular monolith)
     └── src/modules/<name>/{model.js, routes.js, service.js}
+    └── src/modules/payments/provider/   provider seam: mockSandbox.js (sync) · sslcommerz.js (hosted redirect)
     └── src/routes/index.js        all mounts under /api
     └── src/{config, middleware, models, utils}
-    └── test/*.test.js · scripts/seed-admin.js
+    └── test/*.test.js · scripts/{seed-admin,seed-trips}.js
 ```
 
 ## Coding conventions
@@ -53,8 +55,8 @@ Railway_Ticket/
 - **Modular monolith:** modules communicate via in-process service calls only — no inter-module HTTP, events, queues, or webhooks.
 - **Dependency direction (no cycles):** search → schedules/trains/stations/inventory; bookings → inventory/schedules/…; payments → bookings *only via a bookings service method* (never mutates Booking docs itself); admin is read-only.
 - **Data ownership:** only the owning module's service writes its collection (`bookings` status, `payments` status, `inventory` → `seat_reservations`).
-- **Transactions:** cross-document invariants run in ONE transaction coordinated by the service; no external I/O inside transactions (simulated gateway runs *before* the confirmation transaction).
-- **Auth:** JWT (HS256, 7 d, `{sub, role}`) via `Authorization: Bearer`; middleware `optionalAuth`/`requireAuth`/`requireAdmin`; role never read from the request body; every admin route re-checks server-side (UI guards are cosmetic).
+- **Transactions:** cross-document invariants run in ONE transaction coordinated by the service; no external I/O inside transactions (gateway session init / charge / validator API calls happen *before* the confirmation transaction).
+- **Auth:** Better Auth session tokens (issued via `/api/better-auth`, carried as `Authorization: Bearer`, validated by `auth.api.getSession`) are the client's credential; the legacy JWT (HS256, 7 d, `{sub, role}`) is still accepted as fallback; middleware `optionalAuth`/`requireAuth`/`requireAdmin`; role never read from the request body; every admin route re-checks server-side (UI guards are cosmetic).
 - Physical **train ≠ trip**: inventory and bookings hang off a trip (route × train × date), never off a train.
 
 ## Database rules
@@ -74,7 +76,7 @@ Railway_Ticket/
 - Everything under `/api`, REST/JSON. Errors are always `{"error": "human-readable message"}` — never stack traces or internal details.
 - Status map: 400 validation/business · 401 unauthenticated · 403 forbidden · 404 unknown · 409 conflict (`E11000`, duplicates, in-use) · 500 generic (logged server-side).
 - Success shapes: single `{train}`/`{route}`/`{trip}`/`{user}`/`{station}`; lists `{trains}`/`{routes}`/`{trips}`/`{stations}`/`{users}`/`{bookings}`; actions `{ok: true, …}`.
-- Simulated payment failure is **not** an HTTP error: `200` with `payment.status: "FAILED"` (retry stays allowed).
+- Payment failures are **not** HTTP errors: a simulated decline or gateway session-init failure returns `200` with `payment.status: "FAILED"` (booking + hold untouched; retry allowed). A validator outage leaves the payment `PENDING` (`lastError` explains); invalid/unknown callbacks never settle.
 - Unknown API routes → JSON 404. 4xx messages are shown verbatim in the UI — write actionable text.
 
 ## Security requirements
@@ -84,16 +86,16 @@ Railway_Ticket/
 - CORS = explicit allowlist (never `*` with credentials); helmet; JSON body cap 100 kb; login/register rate-limited.
 - `requireAdmin` server-side on **every** admin endpoint; no account enumeration on login/register.
 - No `dangerouslySetInnerHTML`; tokens live in `localStorage` + header (no cookies → no CSRF surface).
-- Payments accept only test tokens (`bkash_test`, `card_test`); PII limited to name/age/gender/phone/optional email.
+- Payments: the mock provider accepts only test tokens (`bkash_test`, `card_test`); SSLCommerz hosts its own payment page, so card/bank data never reaches this server or database — only test tokens or gateway transaction references (`tran_id`, bank transaction id). Store credentials come from env (never committed/returned); `SSLCOMMERZ_BASE_URL` override is rejected in production. PII limited to name/age/gender/phone/optional email.
 
 ## Testing requirements
 
 Verified commands (re-verify if tooling changes — never guess):
 
-- **Client:** `cd railway-client && npm run build` and `npm run lint` (flat-config ESLint, `eslint-config-next/core-web-vitals`).
-- **Server:** `cd railway-server && npm test` — six suites: foundation (53), search (73), concurrency (124), admin (194), payments (118), bookings (102) = **664 checks**; boots in-memory MongoDB (replica set where transactions are needed), no `.env` required.
-- **Server boot:** `cd railway-server && npm run start` — needs `.env` with `MONGODB_URI`; without it, fails fast with a readable config error (expected behavior).
-- **Admin seed:** `cd railway-server && npm run seed:admin` — idempotent (`admin@railsathi.local` / `admin12345`).
+- **Client:** `cd client && npm run build` and `npm run lint` (flat-config ESLint, `eslint-config-next/core-web-vitals`).
+- **Server:** `cd server && npm test` — seven suites: foundation (56), search (73), concurrency (124), admin (224), payments (127), sslcommerz (96), bookings (116) = **816 checks**; boots in-memory MongoDB (replica set where transactions are needed), no `.env` required. The default suites pin `PAYMENT_PROVIDER=mock-sandbox`; the SSLCommerz suite sets `sslcommerz` + a local fake gateway via `SSLCOMMERZ_BASE_URL`.
+- **Server boot:** `cd server && npm run start` — needs `.env` with `MONGODB_URI`; without it, fails fast with a readable config error (expected behavior).
+- **Admin seed:** `cd server && npm run seed:admin` — idempotent (`admin@railsathi.local` / `admin12345`).
 - Any new endpoint or changed business rule **needs test coverage** in the matching suite.
 
 ## Important business rules
@@ -104,9 +106,10 @@ Verified commands (re-verify if tooling changes — never guess):
 - Unpaid bookings hold seats **15 minutes**, then expire and release them.
 - Refund tiers (strict): **>48 h → 90 %, >12 h → 50 %, ≤12 h → 0 %**; refunds are recorded, never transferred.
 - State machine: `PENDING_PAYMENT → BOOKED | CANCELLED | EXPIRED`; `BOOKED → REFUNDED | CANCELLED`; illegal transitions → 400.
-- Guest booking allowed — **phone required**; lookup/cancel needs PNR + matching phone (or an admin).
-- Admin: deactivate-not-delete (in-use station, trip-backed train/route → 409); self-lockout refused; trip cancel releases all active reservations in one transaction; `delayMinutes` 0–1440.
+- Guest booking allowed — **phone required**; guest payment, lookup and cancellation use **PNR + matching phone** (or a signed-in owner/admin token). Missing ownership proof → 401, wrong phone → 403 (no booking data leaked).
+- Admin: deactivate-not-delete (in-use station, trip-backed train/route → 409); self-lockout refused; trip cancel releases all active reservations in one transaction; `delayMinutes` 0–1440. `npm run seed:trips` (from `server/`) idempotently schedules daily trips for the next 30 days.
 - Seat inventory decrements atomically — double-booking is impossible (database-enforced; see Database rules).
+- Payment providers (`PAYMENT_PROVIDER`): `mock-sandbox` (default; sync; `bkash_test`/`card_test`; optional `simulation: "failure"|"pending"`; signed webhook only) or `sslcommerz` (`PAYMENT_MODE=sandbox` default → shared `testbox` store / `sandbox.sslcommerz.com`; `live` requires explicit `SSLCOMMERZ_STORE_ID`/`SSLCOMMERZ_STORE_PASSWORD` / `securepay.sslcommerz.com`). `GET /api/payments/config` drives the client UI. Hosted checkout: pay returns `PENDING` + `redirectUrl` (reused while unexpired; replaced after timeout); success/IPN settles only after validator API confirms `VALID`/`VALIDATED` + matching `tran_id`/amount/currency; fail/cancel/validation failure sets payment `FAILED` while booking stays `PENDING_PAYMENT` with seats held (retry allowed); settled payments are never rewritten. Callbacks: `GET+POST /api/payments/sslcommerz/{success,fail,cancel}` → 303 to `${corsOrigins[0]}/payment/result?status=…&pnr=…&phone=…`; `POST /api/payments/sslcommerz/ipn` → JSON.
 
 ---
 

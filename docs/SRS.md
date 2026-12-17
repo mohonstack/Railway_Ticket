@@ -42,19 +42,19 @@ Travellers and admins interact through a responsive Next.js frontend (React, Tai
 ### 2.2 Operating environment
 - Client: latest 2 versions of Chrome, Edge, Firefox, Safari; viewports ≥ 360 px; JavaScript enabled.
 - Server: Node.js 20+; API on `:4000`, frontend dev server on `:3000`; MongoDB Atlas (replica set — required for transactions).
-- Configuration via environment (`MONGODB_URI`, `JWT_SECRET`, `CORS_ORIGIN`, `NEXT_PUBLIC_API_URL`); `.env` never committed.
+- Configuration via environment (`MONGODB_URI`, `JWT_SECRET`, `CORS_ORIGIN`, `BETTER_AUTH_URL`, `NEXT_PUBLIC_API_URL`, `PAYMENT_PROVIDER`, `PAYMENT_MODE`); `.env` never committed. `PAYMENT_PROVIDER` selects `mock-sandbox` (default; in-process simulation) or `sslcommerz` (hosted checkout); `PAYMENT_MODE` is `sandbox` by default, while `live` requires explicit SSLCommerz store credentials from env. `BETTER_AUTH_URL` is the public API origin used to build SSLCommerz callback URLs.
 
 ### 2.3 Constraints
 | ID | Constraint |
 |---|---|
 | CON-1 | JavaScript/JSX only — no TypeScript anywhere |
 | CON-2 | Single deployable API (modular monolith); no microservices, queues, or external buses |
-| CON-3 | No real integrations: payments, railway data, SMS, email, NID are simulated or absent |
+| CON-3 | Railway data, SMS, email, and NID are simulated or absent. Payment integration is limited to the provider seam: in-process mock sandbox or **SSLCommerz hosted checkout** (sandbox-first; live only with explicit real env credentials; no direct bKash/Nagad integration, no card data stored) |
 | CON-4 | English-only UI; one-way search |
 | CON-5 | All railway data is seeded; no official BR policies encoded |
 
 ### 2.4 Dependencies
-MongoDB Atlas availability; npm registry; seeded reference data present (a system with no stations cannot search — see EC-021).
+MongoDB Atlas availability; npm registry; seeded reference data present (a system with no stations cannot search — see EC-021). For hosted payments, reachability of the configured SSLCommerz origin (sandbox by default) is required; when it is unreachable, session init fails as a retryable domain outcome and the mock provider can be selected by env instead.
 
 ---
 
@@ -62,7 +62,7 @@ MongoDB Atlas availability; npm registry; seeded reference data present (a syste
 
 | Role | Creation | Session | Distinct privileges |
 |---|---|---|---|
-| **Guest** | none | none (optional token) | Search; book with phone; view/cancel own booking via PNR + phone |
+| **Guest** | none | none (optional token) | Search; book with phone; pay/view/cancel own booking via PNR + matching phone |
 | **Registered user** | self-registration | JWT (7 days) | All guest rights + booking history bound to account |
 | **Admin** | seed script only | JWT with `role=admin` | Everything above for any booking + admin console (stations, trains/schedules, inventory config, booking monitoring, stats) |
 
@@ -72,7 +72,7 @@ MongoDB Atlas availability; npm registry; seeded reference data present (a syste
 |---|:---:|:---:|:---:|
 | `GET` stations, search, availability | ✅ | ✅ | ✅ |
 | Create booking (phone required) | ✅ | ✅ | ✅ |
-| Read/cancel booking with matching phone | ✅ | ✅ | ✅ |
+| Pay/read/cancel booking with matching phone | ✅ | ✅ | ✅ |
 | Read/cancel **any** booking | ❌ | ❌ | ✅ |
 | `GET /me/bookings` (own history) | ❌ | ✅ | ✅ |
 | Admin endpoints (CRUD, stats, all bookings) | ❌ | ❌ | ✅ |
@@ -128,15 +128,18 @@ Authorization is enforced **server-side on every request** (FR-AUTH-005); UI hid
 | FR-BKG-009 | The system **shall** enforce the booking state machine (§5, BR-015): any transition not listed shall be rejected with 400 and no data change. | Must |
 | FR-BKG-010 | Fare computation (BR-007) **shall** occur server-side only; the client displays the server-provided total. | Must |
 
-### 4.5 Payment (simulated) — `PAY`
+### 4.5 Payment — `PAY`
 
 | ID | Requirement | P |
 |---|---|---|
-| FR-PAY-001 | The system **shall** accept payments only from `PENDING_PAYMENT` bookings using method ∈ {`bkash_test`, `card_test`}; other states return 400 (EC-010). | Must |
-| FR-PAY-002 | On simulated success the system **shall**, atomically with the booking transition: set payment `PAID` (with `TEST-` transaction id and timestamp) and booking `BOOKED`, converting all holds to `CONFIRMED`. | Must |
-| FR-PAY-003 | On simulated failure (`shouldSucceed=false`) the system **shall** record payment attempt `FAILED`, keep the booking `PENDING_PAYMENT` and seats held until `expiresAt`, and return the booking so the client can offer retry (EC-009). | Must |
-| FR-PAY-004 | The system **shall** append every attempt (time, method, result, transaction id) to the payment audit trail. | Should |
-| FR-PAY-005 | The system **shall not** accept, transmit, or store real card/bank credentials at any point (CON-3). | Must |
+| FR-PAY-001 | The system **shall** accept payments only from `PENDING_PAYMENT` bookings; other states return 400 (EC-010). Ownership follows the booking rule: a payment or payment-status request requires either a signed-in owner/admin token or the booking's phone (guest flow — phone in the pay body, query for status); no proof returns 401 and a mismatched phone returns 403 without leaking booking data. Accepted methods depend on the active provider from `GET /payments/config`: `mock-sandbox` accepts `bkash_test` / `card_test` (optional `simulation: "failure"\|"pending"`), `sslcommerz` accepts only `sslcommerz`; unsupported methods or simulation on a non-simulating provider return 400. | Must |
+| FR-PAY-002 | On verified success the system **shall**, atomically with the booking transition: set payment `PAID` (provider transaction id — `TEST-…` for mock, bank transaction id for SSLCommerz — and timestamp) and booking `BOOKED`, converting all holds to `CONFIRMED`. Mock success is confirmed in-process; SSLCommerz success/IPN settles only after the validator API confirms status `VALID`/`VALIDATED` with matching `tran_id`, amount, and currency. | Must |
+| FR-PAY-003 | On failure the system **shall** record payment attempt `FAILED` (simulated decline, SSLCommerz session-init failure, fail/cancel callback, or validation mismatch), keep the booking `PENDING_PAYMENT` and seats held until `expiresAt`, and return the booking so the client can offer retry (EC-009). Gateway failures are HTTP 200 domain outcomes (`payment.status: "FAILED"`), not HTTP errors. | Must |
+| FR-PAY-004 | The system **shall** append every attempt (time, method, result, transaction id) to the payment audit trail, and append pending-payment timeout sweeps as failed attempts. | Should |
+| FR-PAY-005 | The system **shall not** accept, transmit, or store real card/bank credentials at any point (CON-3). Under SSLCommerz the payment form is hosted by SSLCommerz; only gateway transaction references (`tran_id` in `providerRef`, bank transaction id) are stored. | Must |
+| FR-PAY-006 | For hosted checkout the system **shall** initiate a session outside any transaction, return `PENDING` with a `redirectUrl` validated to the SSLCommerz domain (or non-production test override), persist and reuse the URL while the payment remains pending (replacing it after timeout), and redirect browser callbacks (`success`/`fail`/`cancel`) to the client `/payment/result` page (303, without leaking PNR for unknown/invalid transactions) while `ipn` returns JSON. | Must |
+| FR-PAY-007 | A validator API outage **shall** leave the payment `PENDING` with an explanatory `lastError` (no settlement); forged, unknown, mismatched, or duplicate/late callbacks **shall** never settle or rewrite a payment. | Must |
+| FR-PAY-008 | `GET /payments/config` **shall** advertise the active provider, mode, flow, methods, and simulation support without exposing any secrets. `POST /payments/webhook` (signed mock webhooks) is mock-provider only and returns 400 under SSLCommerz. | Must |
 
 ### 4.6 Ticket — `TKT`
 
@@ -185,7 +188,7 @@ Identical to PRD §7 (IDs align); restated here as the specification baseline.
 | BR-009 | Inventory keyed by trip; a seat is unavailable for a requested segment range iff an active reservation shares ≥ 1 segment; reservation writes are atomic and database-enforced (partial unique index) | Approved |
 | BR-010 | Seat assignment automatic, first-free order per coach; immutable after booking | Approved |
 | BR-011 | `expiresAt = createdAt + 15 min` for `PENDING_PAYMENT` | **Assumption A-005** |
-| BR-012 | Payment methods limited to `bkash_test`, `card_test`; failure retains hold | Approved |
+| BR-012 | Payment runs through the active provider (`mock-sandbox` methods `bkash_test`, `card_test` or `sslcommerz` hosted checkout; settlement confirmed server-side only); failure retains booking + hold | Approved |
 | BR-013 | Refund % at cancellation: `hoursToDeparture > 48 → 90`, `> 12 → 50`, else `0` (strict `>`) | Approved |
 | BR-014 | Cancel allowed while `status ∈ {PENDING_PAYMENT, BOOKED}` and `now < departureAt`; refund recorded only | Approved / A-009 |
 | BR-015 | States: `PENDING_PAYMENT → {BOOKED, CANCELLED, EXPIRED}`; `BOOKED → {CANCELLED, REFUNDED}`; terminal: `{CANCELLED, REFUNDED, EXPIRED}` | Approved |
@@ -206,7 +209,7 @@ Identical to PRD §7 (IDs align); restated here as the specification baseline.
 | NFR-001 | Performance | Search API p95 < 2 s; booking creation p95 < 3 s at portfolio load (≤ 20 concurrent users) | Timed API tests |
 | NFR-002 | Integrity | **Zero** double-booked seats under concurrent attempts (SC-2) | Concurrency test: N parallel bookings for last seat |
 | NFR-003 | Security | bcrypt (≥10) for passwords; JWT signed with server-side secret; secrets never in client bundle/repo; CORS allowlist; helmet; rate-limited auth endpoints; no `dangerouslySetInnerHTML` | Code review + config check |
-| NFR-004 | Reliability | Failed/expired payments release seats deterministically; sweeps idempotent (safe to re-run); no orphaned `HELD` rows beyond grace period | Repeat seed/sweep runs; EC-008 test |
+| NFR-004 | Reliability | Failed/expired payments release seats deterministically; sweeps idempotent (safe to re-run); no orphaned `HELD` rows beyond grace period; callback processing idempotent and settled payments immutable | Repeat seed/sweep runs; EC-008 test; duplicate/forged callback tests |
 | NFR-005 | Usability | Complete booking in ≤ 4 screens; all errors in plain language with a recovery action; responsive from 360 px; visible focus states | Demo script (SC-1) |
 | NFR-006 | Compatibility | Latest 2 versions of Chrome/Edge/Firefox/Safari; no IE | Manual spot-check |
 | NFR-007 | Accessibility | Semantic landmarks/labels, keyboard-navigable forms, text contrast ≥ 4.5:1, status conveyed by text (not color alone) | Lighthouse/axe spot-check |
@@ -232,7 +235,7 @@ Response contract: all failures return `{ "error": "…" }` (FR-X-002); 500s log
 | EC-006 | Requested class full at search | Availability = 0 | 200, `available: 0` | "Sold out", action disabled |
 | EC-007 | Concurrent last-seat booking | Partial unique index conflict (`E11000`) | 409 after bounded retry | "Seats just taken — try another" |
 | EC-008 | Payment after 15-min hold | Sweep / lazy reclaim (FR-BKG-008) | Booking `EXPIRED`; pay attempt → 400 | "Hold expired — please book again" |
-| EC-009 | Simulated gateway decline | `shouldSucceed=false` | 200, payment `FAILED`, hold intact | Failure notice + Retry |
+| EC-009 | Simulated decline, gateway init/validation/callback failure, or validator outage | `simulation: "failure"`; SSLCommerz init rejection, fail/cancel callback, validator invalid status or field mismatch; socket/HTTP outage | 200 with payment `FAILED` and hold intact (retry allowed); validator outage leaves payment `PENDING` with `lastError` | Failure notice + Retry; outage shows "couldn't confirm yet — try again" |
 | EC-010 | Pay/cancel on terminal booking | State machine (BR-015) | 400 | "Already cancelled/paid" + current status |
 | EC-011 | Invalid passenger payload / > 4 | Booking validation | 400 with field errors | Field-level messages; nothing reserved |
 | EC-012 | PNR not found | Lookup miss | 404 | "Booking not found" |
@@ -258,7 +261,7 @@ Response contract: all failures return `{ "error": "…" }` (FR-X-002); 500s log
 | US-003 Auth | FR-AUTH-001/002/003, EC-016 |
 | US-004 Guest booking | FR-BKG-001/002/003, BR-005/006/018, EC-011 |
 | US-005 Account booking | FR-BKG-004, FR-BKG-006 |
-| US-006 Payment | FR-PAY-001/002/003/005, BR-012, EC-009 |
+| US-006 Payment | FR-PAY-001–008, BR-012, EC-009 |
 | US-007 Ticket | FR-TKT-001/002 |
 | US-008 Lookup | FR-BKG-005, FR-TKT-003, EC-012/013 |
 | US-009 Cancel | FR-BKG-007/009, BR-013/014, EC-010/014/015 |

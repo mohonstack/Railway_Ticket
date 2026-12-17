@@ -92,8 +92,10 @@ erDiagram
     }
     PAYMENTS {
         objectId bookingId FK
+        string method
         string status
         int amount
+        string providerRef
     }
     SEAT_RESERVATIONS {
         objectId tripId FK
@@ -290,23 +292,32 @@ One booking = one trip + one segment + one class + 1–4 passengers (single-clas
 |---|---|---|
 | `bookingId` | ObjectId | ref → `bookings`, **unique** (one payment record per booking) |
 | `amount`, `currency` | Int / String | snapshot of what was charged |
-| `method` | String | `"bkash_test"` \| `"card_test"` (simulated only — no real PAN, per `AGENTS.md`) |
-| `status` | String | see §7 |
-| `transactionId` | String | `"TEST-…"` from the simulated gateway |
+| `method` | String | `"bkash_test"` \| `"card_test"` (mock-sandbox) or `"sslcommerz"` (hosted checkout) — no card data is ever stored |
+| `status` | String | see §7/§9 |
+| `transactionId` | String | `"TEST-…"` from the mock gateway; bank transaction id (`bank_tran_id`) after SSLCommerz validation |
+| `providerRef` | String\|null | provider-native reference: mock transaction id or SSLCommerz `tran_id` (the callback match key) |
+| `redirectUrl` | String\|null | hosted-checkout session URL while `PENDING` (returned to the client; cleared on settle/fail/timeout) |
+| `lastError` | String\|null | latest failure/pending reason surfaced to the UI; `null` when clean |
+| `expiresAt` | Date\|null | pending-payment timeout deadline (`PAYMENT_PENDING_TTL_MS`, default 15 min); swept to `FAILED` ("payment timeout") |
+| `idempotencyKey` | String\|null | optional client-supplied key; unique when present |
 | `attempts` | [Subdocument] | audit: `{ at, method, status, transactionId, error }` |
 | `refundAmount`, `refundedAt` | Int / Date | cumulative refunded (0 … amount) |
-| `paidAt` | Date | |
+| `paidAt` | Date\|null | |
+| `createdAt`, `updatedAt` | Date | |
 
 ```json
 { "_id": ObjectId("675039…d01"), "bookingId": ObjectId("675028…c44"),
-  "amount": 1090, "currency": "BDT", "method": "bkash_test", "status": "PAID",
-  "transactionId": "TEST-482913",
+  "amount": 1090, "currency": "BDT", "method": "sslcommerz", "status": "PAID",
+  "transactionId": "BANK-482913", "providerRef": "RTBM8X2K1A9F3C2",
+  "redirectUrl": null, "lastError": null, "expiresAt": null, "idempotencyKey": null,
   "attempts": [
-    { "at": ISODate("2026-12-05T09:12:40Z"), "method": "card_test",  "status": "FAILED",  "transactionId": "TEST-118204", "error": "simulated decline" },
-    { "at": ISODate("2026-12-05T09:13:10Z"), "method": "bkash_test", "status": "PAID",   "transactionId": "TEST-482913", "error": null }
+    { "at": ISODate("2026-12-05T09:12:40Z"), "method": "sslcommerz", "status": "PENDING", "transactionId": null, "error": null },
+    { "at": ISODate("2026-12-05T09:13:10Z"), "method": "sslcommerz", "status": "PAID",    "transactionId": "BANK-482913", "error": null }
   ],
   "refundAmount": 0, "refundedAt": null, "paidAt": ISODate("2026-12-05T09:13:10Z") }
 ```
+
+Mock-sandbox payments use `method: "bkash_test" | "card_test"`, `transactionId: "TEST-…"` and `providerRef` equal to the mock transaction id; their `attempts` trail mirrors simulated failures (`error: "simulated decline"`). Hosted SSLCommerz payments store only the `tran_id` (`providerRef`), the validator-confirmed bank transaction id and the redirect URL while pending — never card numbers, CVV, card holder data or raw callback payloads.
 
 ### 3.10 `seat_reservations` *(the core inventory entity)*
 
@@ -467,7 +478,7 @@ Atlas runs as a **replica set**, so multi-document transactions are available. T
 
 - **Replica set required.** A standalone `mongod` (a common local default) throws *"Transaction numbers are only allowed on a replica set member or mongos."* Use Atlas (already the choice) or run local single-node replica set (`mongod --replSet rs0` + `rs.initiate()`).
 - Use the driver's retrying wrapper (`withTransaction` semantics) to absorb `TransientTransactionError`.
-- Keep transactions **short**: no external HTTP (simulated gateway calls happen *before* the confirmation transaction), write documents in a stable order, and never hold a transaction across user interaction.
+- Keep transactions **short**: no external HTTP (mock charges, SSLCommerz session init and validator API calls all happen *before* the confirmation transaction), write documents in a stable order, and never hold a transaction across user interaction.
 - Single-document writes (status flips on one booking or one payment) remain transaction-free by default; transactions are reserved for **cross-document invariants**.
 
 ---
@@ -500,7 +511,7 @@ stateDiagram-v2
 
 ### `payments.status`
 
-`PENDING` → `PAID` | `FAILED` (attempts array records each try) → `REFUNDED` (full) or `PARTIALLY_REFUNDED` (90/50 % tiers). `FAILED` can return to `PENDING` on a retry attempt.
+`PENDING` → `PAID` | `FAILED` (the attempts array records each try; a hosted-session timeout also marks the attempt `FAILED` with `"payment timeout"`) → `REFUNDED` (full) or `PARTIALLY_REFUNDED` (90/50 % tiers). `FAILED` can return to `PENDING` on a retry attempt. Under SSLCommerz only validator-API-confirmed results (`VALID`/`VALIDATED` with matching `tran_id`, amount and currency) may set `PAID`; fail/cancel callbacks and validation mismatches mark the pending attempt `FAILED` while the booking stays `PENDING_PAYMENT` and its holds stay `HELD`. Settled payments are never rewritten (duplicate/late callbacks are no-ops).
 
 ### `seat_reservations.status`
 
@@ -528,5 +539,5 @@ stateDiagram-v2
 ## 10. Scale and postponed considerations
 
 - **Sizing:** a trip has ~6–12 coaches / ~300–500 seats; reservations per trip are bounded by seats × few hops — all well under document limits; per-reservation documents scale linearly with no 16 MB risk.
-- **Postponed (per `AGENTS.md`):** seat-map selection UI, ladies/quotas, waitlist, geospatial station queries, coach formation swaps per trip, multi-trainset per train number, real payment/refund providers, Bangla field localization.
+- **Postponed (per `AGENTS.md`):** seat-map selection UI, ladies/quotas, waitlist, geospatial station queries, coach formation swaps per trip, multi-trainset per train number, direct bKash/Nagad integrations, live payment credentials, refunds to original payment method, Bangla field localization.
 - **No database-level cascades in MongoDB:** deletions are application-enforced (station/train delete blocked while referenced — consistent with the admin rules in `ARCHITECTURE.md` §2); terminal bookings are purged together with their reservations in one transaction.

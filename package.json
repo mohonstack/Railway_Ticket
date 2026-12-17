@@ -3,11 +3,21 @@
   "private": true,
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:server": "npm --prefix railway-server run dev",
-    "dev:client": "npm --prefix railway-client run dev",
-    "build": "npm --prefix railway-client run build",
-    "lint": "npm --prefix railway-client run lint",
-    "test": "npm --prefix railway-server test",
-    "seed:admin": "npm --prefix railway-server run seed:admin"
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "lint": "npm --prefix client run lint",
+    "test": "npm --prefix server test",
+    "seed:admin": "npm --prefix server run seed:admin",
+    "stack:start": "node scripts/stack.mjs start",
+    "stack:stop": "node scripts/stack.mjs stop",
+    "stack:restart": "node scripts/stack.mjs restart",
+    "stack:status": "node scripts/stack.mjs status",
+    "stack:build": "node scripts/stack.mjs build",
+    "stack:install": "node scripts/stack.mjs install",
+    "stack:uninstall": "node scripts/stack.mjs uninstall"
+  },
+  "dependencies": {
+    "sslcommerz-lts": "^1.2.0"
   }
 }

@@ -2,14 +2,14 @@
 
 > **Status:** design specification · **Companions:** `docs/ARCHITECTURE.md` (system design), `docs/DATABASE.md` (data model), `AGENTS.md` (binding product constraints).
 > **Stack context:** Next.js + Tailwind CSS + DaisyUI, JavaScript/JSX only. This document describes **what to build and how it behaves** — no code.
-> **Product name:** **RailSathi** (already referenced in `railway-client/src/app/globals.css` and `railway-client/src/lib/api.js`).
-> **Data honesty rule:** all timetables, fares, seats, and payments are **simulated**. Every public page carries a "not affiliated with Bangladesh Railway" disclaimer (§4.1, footer).
+> **Product name:** **RailSathi** (already referenced in `client/src/app/globals.css` and `client/src/lib/api.js`).
+> **Data honesty rule:** all timetables, fares, and seat inventory are **simulated**. Payment is either the in-process **mock sandbox** (fake test methods, no network) or **SSLCommerz hosted checkout** (sandbox-first; card/wallet details are entered only on SSLCommerz's own page and never touch this app). Every public page carries the "not affiliated with Bangladesh Railway" disclaimer (§4.1, footer).
 
 ---
 
 ## 0. Scope and grounding rules
 
-1. **MVP scope only** (per `AGENTS.md`): search → availability → booking with passenger details → auto seat assignment → PNR → simulated payment → e-ticket → cancel with tiered refund → lookup by PNR + phone → auth → admin CRUD. Nothing beyond it without asking first.
+1. **MVP scope only** (per `AGENTS.md`): search → availability → booking with passenger details → auto seat assignment → PNR → payment (mock sandbox test methods or SSLCommerz hosted checkout, sandbox-first) → e-ticket → cancel with tiered refund → lookup by PNR + phone → auth → admin CRUD. Nothing beyond it without asking first.
 2. **Seat selection is NOT a clickable seat map.** The page called *Seat selection* in this spec is a **class + passenger-count selection page with a read-only availability view**; actual seats are **assigned automatically by the server at booking time**. Interactive seat-map picking is explicitly postponed (§11). Every UI hint must say so in plain words: *"Seats are assigned automatically — you cannot pick specific seats."*
 3. **Server is authoritative.** The UI never computes final fares, availability, cutoff eligibility, or refunds. The UI *estimates* (e.g. refund preview) only when clearly labelled "estimate".
 4. **Two audiences, two shells:** a public passenger app and a role-guarded admin area (`role === "admin"`), each with its own navigation chrome.
@@ -31,7 +31,7 @@
 
 1. **Booking first.** The search form is the visual center of gravity; every page keeps a path back to it.
 2. **One decision per step.** The flow is chopped into small pages (train → seats → passengers → payment) so users never face a mega-form.
-3. **Trust through transparency.** Simulated payment, estimated fares, refund rules, and hold countdowns are shown *before* commitment, never hidden.
+3. **Trust through transparency.** Payment mode (mock sandbox or hosted SSLCommerz), estimated fares, refund rules, and hold countdowns are shown *before* commitment, never hidden.
 4. **Railway-flavored, not railway-costumed.** Timelines, PNR codes, coach chips, and status badges evoke rail travel; decoration never competes with task completion.
 5. **Consistent states.** Every data-driven surface implements the same four states: loading, empty, success, error (§7).
 6. **Mobile-first.** Most ticket purchases happen on a phone; the desktop layout is the enhancement.
@@ -53,7 +53,7 @@
 
 ### 2.2 Color tokens
 
-Already declared in `railway-client/src/app/globals.css` — this spec **ratifies them as the source of truth**.
+Already declared in `client/src/app/globals.css` — this spec **ratifies them as the source of truth**.
 
 | Token | Hex | Role |
 |---|---|---|
@@ -175,16 +175,14 @@ Rules: sentence case for labels and buttons; uppercase only for tiny badges (`PE
 | `/` | Homepage | public | Hero + search widget + discovery |
 | `/search` | Train search | public | Full search form, validation, quick picks |
 | `/results` | Search results | public | Result list for `?from&to&date&pax` |
-| `/trains/[number]` | Train details | public | Timeline, class comparison, policy |
-| `/booking/seats` | Seat selection | public (flow) | Class + passenger count, read-only availability |
-| `/booking/passengers` | Passenger information | public (flow) | 1–4 passenger forms + contact |
-| `/booking/checkout` | Checkout | public (flow) | Summary, hold countdown, simulated payment |
-| `/booking/[pnr]` | Booking confirmation | public | Success page, assigned seats |
-| `/ticket/[pnr]` | E-ticket | PNR + phone or owner | Printable ticket |
-| `/bookings` | My bookings | auth + guest lookup | List, tabs, actions |
-| `/profile` | Profile | auth | Account info |
-| `/login`, `/register` | Auth | public | Email + password |
+| `/book` | Passenger details | public (flow) | Selected trip/class, 1–4 passenger forms + contact; creates the booking hold |
+| `/pay` | Checkout / payment | public (flow; PNR + phone gate) | Summary, provider-adaptive payment (mock methods + simulation or SSLCommerz redirect) |
+| `/payment/result` | Payment result | public (gateway return) | Server-confirmed outcome landing for SSLCommerz callbacks (`?status&pnr&phone`) |
+| `/ticket` | E-ticket | PNR + phone or owner | Printable ticket + cancel/refund panel (`?pnr&phone`) |
 | `/lookup` | Find a booking | public | PNR + phone form |
+| `/dashboard` | Passenger dashboard | auth | Upcoming bookings, history, pending-payment recovery, profile |
+| `/account` | — | auth | Redirects to `/dashboard` |
+| `/login`, `/register` | Auth | public | Email + password |
 
 **Admin** (all require `role === "admin"`; guard redirects to `/login` with `next` param)
 
@@ -196,6 +194,7 @@ Rules: sentence case for labels and buttons; uppercase only for tiny badges (`PE
 | `/admin/stations` | Station management |
 | `/admin/routes` | Route management |
 | `/admin/schedules` | Schedule (trip) management |
+| `/admin/users` | User management |
 
 **Flow-state guard:** `/booking/*` pages read their state from session-scoped storage. A missing/stale state (refresh, deep link, back-button after expiry) redirects to `/results` with a toast: *"Your search session expired — please search again."* Never render a half-empty booking page.
 
@@ -216,7 +215,7 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 
 | Situation | Behavior |
 |---|---|
-| Guest on `/booking/checkout` | Allowed; phone required and validated before booking creation |
+| Guest on `/pay` | Allowed; guest enters the booking phone (or arrives with `?pnr=…&phone=…` from `/book`), and the same phone is sent with the booking read and the pay POST — PNR + matching phone is the payment ownership proof |
 | Logged-in user | Passenger form prefills name/phone/email from profile |
 | Token missing/expired (401) | Clear session, redirect to `/login?next=<original>`, toast "Please sign in again" |
 | Non-admin hits `/admin/*` | Redirect to `/` with toast "Admin access required" |
@@ -240,7 +239,7 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 1. **Hero** — headline, one-line subcopy, the **search widget** (see below), small print: *"Simulated data — no real bookings on Bangladesh Railway."*
 2. **Search widget** — fields: `From` · `To` · `Date` · `Passengers (1–4)` · **Search trains** button. Swap-swap icon button between From/To (rotates 180° on click, swaps values). Desktop: single row of 4 + button; mobile: stacked with swap on the From/To pair.
 3. **Popular routes** — 3–4 cards (e.g. *Dhaka → Chattogram*, *Dhaka → Sylhet*, *Dhaka → Rajshahi*) showing: route name, first departure time, "Fare from ৳450", **Search** link. Cards prefill the widget.
-4. **How it works** — 4 steps with icons: *Search trains → Choose class → Pay (simulated) → Travel with your e-ticket*.
+4. **How it works** — 4 steps with icons: *Search trains → Choose class → Pay (mock or SSLCommerz sandbox) → Travel with your e-ticket*.
 5. **Why RailSathi** — 3 feature tiles: *Instant e-ticket*, *Clear refund rules (90/50/0 %)*, *Find any booking with PNR + phone*.
 6. **Policy strip** — three expandable rows: cancellation & refund tiers, booking window & cutoff, guest booking explained.
 7. **Footer** — disclaimer, links (§3.1).
@@ -387,7 +386,7 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 ### 4.6 Passenger information — `/booking/passengers`
 
 **Purpose:** collect 1–4 passenger identities + contact phone.
-**Entry:** seat selection. **Exit:** **Continue to payment** → creates the booking hold (server call) → `/booking/checkout`.
+**Entry:** seat selection. **Exit:** **Continue to payment** → creates the booking hold (server call) → `/pay?pnr=…&phone=…` (phone carried in the URL so guests skip the phone gate).
 
 **Sections**
 
@@ -422,52 +421,68 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 
 ---
 
-### 4.7 Checkout — `/booking/checkout`
+### 4.7 Checkout / payment — `/pay?pnr=…&phone=…`
 
-**Purpose:** review, watch the hold timer, pay (simulated).
-**Entry:** passenger information. **Exit:** success → confirmation; failure → stays with retry; expiry → recovery state.
+**Purpose:** review the held booking and pay through the provider advertised by `GET /api/payments/config` — either the in-process **mock sandbox** or **SSLCommerz hosted checkout**.
+**Entry:** booking creation redirect or "Complete payment" / "Try payment again" links. **Exit:** mock success → `/payment/result?status=paid&pnr=…&phone=…` → View / print e-ticket; SSLCommerz → browser leaves for the hosted gateway page and returns to `/payment/result`; failure → stays with retry; expiry → recovery state.
 
 **Sections**
 
-1. **Stepper** (step 5).
-2. **Hold countdown** — prominent banner: *"Your seats are held for **14:32**"*. Warning styling ≤ 2 min; at 0 → expiry state (below).
-3. **Order summary card**
-   - Journey: train number + name, `DHK 06:30 → CTG 12:40`, date, class, coach estimate.
-   - Passengers table: name, age, gender, **seat assigned at creation** (e.g. `A · A12`) — seats *are* known once the booking exists, so show them here and on confirmation.
-   - Fare breakdown: `৳450 × 3 passengers = ৳1,350` (server-provided; UI only renders).
-   - PNR display (copy button) — the user already has it before paying.
-4. **Payment method** — two selectable cards: **bKash (test)** · **Card (test)**, each with a `TEST` badge. Above them, a permanent notice: *"Demo payment — nothing is charged. This is a simulated gateway."*
-5. **Simulated-failure control** (portfolio demo affordance) — small checkbox: *"Demo: make this payment fail"* so the failure path is demonstrable. Clearly separated from real options, styled as a dashed "demo" box.
-6. **Pay button** — `Pay ৳1,350` (primary, full width on mobile), disabled while processing.
-7. **Footer note** — *"Payment is simulated. On success your booking becomes confirmed instantly."*
+1. **Header** — H1 "Payment" + provider subtitle: mock *"Simulated gateway — no real payment provider is involved."*; SSLCommerz *"Secure hosted checkout by SSLCommerz — you'll be redirected to their payment page."*
+2. **Order summary card** — PNR + booking status badge, train name/number/class/date, journey line `from time → to time (+1 day)`, duration, passenger count, and **Total payable** (server-provided; UI only renders). The 15-minute hold and PNR+phone ownership rules apply server-side; the guest phone (from `?phone=` or the phone gate) is sent in the pay request body so guest checkout is authorized by PNR + matching phone.
+3. **Payment method** (provider-driven):
+   - **Mock sandbox** (`flow: "sync"`): two selectable radio cards — **bKash Test** · **Card Test**, each stating that nothing is charged and no card/wallet details are collected. A dashed "demo" checkbox *"Simulate failed payment"* sends `simulation: "failure"` for the failure path (portfolio affordance).
+   - **SSLCommerz** (`flow: "redirect"`): a single **SSLCommerz** method card explaining that card, bKash, Nagad or Rocket is completed on SSLCommerz's secure hosted page. No card fields are rendered in this app; the simulation control is not shown.
+4. **Pay button** — primary `Pay ৳1,350` (adds "with SSLCommerz" for hosted), spinner while processing, disabled while paying.
+5. **Footer hint** — mock: *"Test mode only — transactions look like TEST-XXXXXX. Nothing is charged and no card or wallet details are stored."*; SSLCommerz sandbox: *"SSLCommerz sandbox mode — use SSLCommerz test payment credentials; no real money moves."*; SSLCommerz live: *"Payments are processed by SSLCommerz. Card details are entered on SSLCommerz's secure page."*
+6. **Guard states** — missing PNR → "Payment unavailable"; guest with no/mismatched phone → "Confirm your booking" phone form (re-entered phone is sent with the payment request); not found → "Booking not found"; already `BOOKED` → "Payment already completed" + **View e-ticket**.
 
-**Key components:** CountdownBanner, OrderSummary, PaymentMethodCard, PayButton, DemoToggle.
+**Key components:** OrderSummary, PaymentMethodCard, DemoToggle (mock only), PayButton.
 
 **States**
 
 | State | Treatment |
 |---|---|
-| Loading (paying) | Button spinner "Processing…", method cards locked, summary unchanged |
-| Success | Navigate to `/booking/[pnr]` |
-| Simulated failure (domain outcome) | Error alert: *"Payment didn't go through (simulated decline). Your seats are still held."* + **Try again**; attempts counter "Attempt 2 of 3 until hold expires"; booking stays `PENDING_PAYMENT` |
+| Loading | "Loading booking…" placeholder; payment UI waits for `/payments/config` so the correct provider UI renders first |
+| Paying (mock) | Button spinner, controls disabled, summary unchanged |
+| Success (mock) | Navigate to `/payment/result?status=paid&pnr=…&phone=…` (server-verified success page) |
+| Hosted redirect (SSLCommerz) | `POST /bookings/:pnr/pay` returns `PENDING` + `redirectUrl`; browser assigns to the SSLCommerz hosted page; the return is handled by `/payment/result` |
+| Failure (domain outcome) | Inline error alert: `Payment failed: <lastError>. Your booking is still pending payment and your seats remain held — please try again.` — covers simulated decline and gateway init/validation failures; booking stays `PENDING_PAYMENT`, seats held, retry allowed |
+| Pending confirmation (validator outage) | Inline alert: *"Payment is still pending confirmation. Wait a moment and check your booking, then try again."* — payment stays `PENDING`, nothing is settled |
 | Hold expired | Full replacement state (not an alert): clock icon, *"Your hold expired and the seats were released."* + **Search again** + link to **Find a booking** (in case it later exists) |
 | 409 | *"Seats were released — someone else completed a booking."* + **Back to results** |
-| 401 | Redirect to login with `next`, toast, state preserved in session storage so the user resumes here |
+| 401 | Guest without phone proof → **Confirm your booking** phone gate (no login required); signed-in session expired → clear session + redirect to login with `next`, state preserved so the user resumes here |
 | Network error | Alert *"Couldn't reach the server — your booking is still held."* + **Retry** (idempotent) |
 
-**Responsive:** summary first, payment second (single column); sticky bottom = Pay button with total; countdown banner sticks under the navbar on mobile.
+**Responsive:** summary first, payment second (single column); sticky bottom = Pay button with total.
+
+#### 4.7.1 Payment result — `/payment/result?status=…&pnr=…&phone=…`
+
+**Purpose:** server-confirmed success page for all paid bookings (mock + SSLCommerz) and landing page for SSLCommerz browser callbacks (`success` / `fail` / `cancel` → `303`). It never trusts the query string alone: for `status=paid` it fetches the booking with PNR + phone and renders the success summary only when the server reports `BOOKED` with payment `PAID`.
+**Entry:** mock payment success or SSLCommerz callback redirect. **Exit:** e-ticket, retry payment, view booking, or lookup.
+
+| Query `status` | Hero | Body | Actions |
+|---|---|---|---|
+| `paid` (server-verified `BOOKED` + `PAID`) | ✅ "Payment successful" | Verified by the gateway (SSLCommerz named when used); PNR + booking summary card (train, journey times, date, class, passengers with assigned seats, total paid, payment reference) | **View / print e-ticket** → `/ticket?pnr=…&phone=…` · **Book another trip** → `/` |
+| `paid` (unverified / booking not paid) | 🔎 "Payment not verified" | Points to the booking's server-confirmed status; never claims success | **Check booking / pay** · **View booking** |
+| `failed` | ⚠️ "Payment not completed" | Payment could not be confirmed; booking still pending, seats held until hold expiry | **Try payment again** → `/pay?pnr=…&phone=…` · **View booking** → `/ticket?…` |
+| `cancelled` | 🚫 "Payment cancelled" | Payment cancelled at the gateway; booking still pending, seats held | **Try payment again** · **View booking** |
+| `pending` | ⏳ "Payment pending confirmation" | Not verified yet; nothing is confirmed until the gateway validates | **Check booking / pay** · **View booking** |
+| unknown / missing | Treated as `failed` | Same as `failed` | Same as `failed` |
+
+While verifying a `paid` result the page shows a "Confirming your payment…" spinner. When the callback carried no `pnr` (invalid/unknown transaction), the page shows the generic failed copy with a **Look up a booking** → `/lookup` action and never reveals a PNR. Footer note: *"Payment results are confirmed server-side — this page only displays the verified outcome."*
 
 ---
 
 ### 4.8 Booking confirmation — `/booking/[pnr]`
 
 **Purpose:** celebrate + orient; the handoff to the ticket.
-**Entry:** successful payment (also reachable later via My bookings).
+**Entry:** successful payment (via `/payment/result` → View e-ticket; also reachable later via My bookings).
 **Exit:** e-ticket, my bookings, book another.
 
 **Sections**
 
-1. **Success hero** — green check circle, *"Booking confirmed!"*, **PNR in large tabular type** with copy button, status badge `BOOKED`, transaction ID `TEST-482913` (muted, caption size).
+1. **Success hero** — green check circle, *"Booking confirmed!"*, **PNR in large tabular type** with copy button, status badge `BOOKED`, transaction ID (`TEST-482913` for mock; bank transaction id for SSLCommerz — muted, caption size).
 2. **Journey card** — train, date, `DHK 06:30 → CTG 12:40`, class.
 3. **Passengers + seats table** — name · age · gender · `Coach A · Seat A12`.
 4. **Payment summary** — amount paid, method, paid-at timestamp (Asia/Dhaka), currency `BDT`.
@@ -751,14 +766,14 @@ All components are defined once and shared; variants live in the design system, 
 | `ResultCard` | Results | Class chips set pre-selection |
 | `ClassCard` | Seat selection, details | Radio behavior, single-select |
 | `PassengerCard` | Passenger info | Numbered, removable from #2 |
-| `PaymentMethodCard` | Checkout | `TEST` badge mandatory |
+| `PaymentMethodCard` | Checkout | `TEST` badge for mock methods; single SSLCommerz hosted card otherwise |
 | `OrderSummary` | Checkout, confirmation | Server-rendered numbers only |
 | `TicketCard` | E-ticket, confirmation | `print-flat` class |
 | `RefundEstimate` | Ticket, My bookings, admin detail | Always labelled "estimate" until server confirms |
 | `PolicyPanel` | Home, details, checkout | Shared refund/cutoff copy — one source, three placements |
 | `BookingCard` | My bookings | Status-driven action set |
 | `LookupForm` | My bookings, lookup | PNR + phone pair |
-| `DemoToggle` | Checkout | Simulated-failure switch, dashed "demo" styling |
+| `DemoToggle` | Checkout (mock only) | Simulated-failure switch (`simulation: "failure"`), dashed "demo" styling; hidden for SSLCommerz |
 
 ---
 
@@ -911,7 +926,7 @@ Three altitudes, used consistently:
 
 ## 11. Explicitly out of scope (do not design without asking)
 
-Round-trip search · real payments · waitlist/RAC/quotas · **interactive seat-map selection** · Bangla i18n · refunds to original payment method · live tracking · chatbot · SMS/OTP/email notifications · NID verification · QR ticket verification · social login · password reset · profile editing (needs API) · dark theme · multi-currency.
+Round-trip search · direct bKash/Nagad integrations · live SSLCommerz store credentials/onboarding (hosted checkout in sandbox is in scope) · waitlist/RAC/quotas · **interactive seat-map selection** · Bangla i18n · refunds to original payment method · live tracking · chatbot · SMS/OTP/email notifications · NID verification · QR ticket verification · social login · password reset · profile editing (needs API) · dark theme · multi-currency.
 
 ---
 
