@@ -7,6 +7,11 @@
  */
 import dotenv from 'dotenv';
 
+// `.env.local` (gitignored, Next.js-style) overrides `.env` for local secret
+// overrides such as SSLCommerz sandbox store credentials. dotenv never
+// overwrites keys already present in process.env, so loading it first gives
+// it precedence while tests that pre-set variables stay authoritative.
+dotenv.config({ path: '.env.local' });
 dotenv.config();
 
 const DEFAULTS = {
@@ -23,10 +28,11 @@ const DEFAULTS = {
   PAYMENT_PROVIDER: 'mock-sandbox',
   PAYMENT_MODE: 'sandbox',
   PAYMENT_PENDING_TTL_MS: 15 * 60 * 1000, // matches the 15-minute seat hold
-  // Shared SSLCommerz sandbox test store (sandbox only — live mode requires
-  // SSLCOMMERZ_STORE_ID / SSLCOMMERZ_STORE_PASSWORD from the environment).
+  // SSLCommerz's official shared sandbox test store (from their integration
+  // docs: testbox / qwerty). Sandbox only — live mode requires
+  // SSLCOMMERZ_STORE_ID / SSLCOMMERZ_STORE_PASSWORD from the environment.
   SSLCOMMERZ_STORE_ID: 'testbox',
-  SSLCOMMERZ_STORE_PASSWORD: 'testbox',
+  SSLCOMMERZ_STORE_PASSWORD: 'qwerty',
 };
 
 const VALID_NODE_ENVS = new Set(['development', 'test', 'production']);
@@ -149,7 +155,27 @@ function validate() {
     );
   }
 
-  const paymentMode = (process.env.PAYMENT_MODE?.trim() || DEFAULTS.PAYMENT_MODE).toLowerCase();
+  // PAYMENT_MODE is authoritative when set; SSLCOMMERZ_IS_SANDBOX (the name
+  // used in SSLCommerz's own samples) selects the mode only when PAYMENT_MODE
+  // is unset: "true" → sandbox, "false" → live.
+  const rawPaymentMode = process.env.PAYMENT_MODE?.trim();
+  const rawIsSandbox = process.env.SSLCOMMERZ_IS_SANDBOX?.trim();
+  let paymentMode;
+  if (rawPaymentMode) {
+    paymentMode = rawPaymentMode.toLowerCase();
+  } else if (rawIsSandbox) {
+    const normalized = rawIsSandbox.toLowerCase();
+    if (normalized === 'true' || normalized === 'false') {
+      paymentMode = normalized === 'false' ? 'live' : 'sandbox';
+    } else {
+      problems.push(
+        `SSLCOMMERZ_IS_SANDBOX must be "true" or "false" (received "${rawIsSandbox}").`,
+      );
+      paymentMode = DEFAULTS.PAYMENT_MODE;
+    }
+  } else {
+    paymentMode = DEFAULTS.PAYMENT_MODE;
+  }
   if (!VALID_PAYMENT_MODES.has(paymentMode)) {
     problems.push(
       `PAYMENT_MODE must be one of ${[...VALID_PAYMENT_MODES].join(', ')} ` +

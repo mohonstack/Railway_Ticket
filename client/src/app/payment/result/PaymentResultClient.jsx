@@ -5,7 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { q } from "@/lib/api";
 import { useFetch } from "@/lib/hooks";
 import StatusBadge from "@/components/StatusBadge";
-import { dateLabel, duration, money } from "@/lib/format";
+import { dateLabel, dateTimeLabel, duration, money } from "@/lib/format";
 
 const GENDER_LABEL = { M: "Male", F: "Female", O: "Other" };
 const METHOD_LABEL = {
@@ -46,13 +46,22 @@ const UNVERIFIED = {
   hint: "If you just completed payment, allow a moment and try again from your booking.",
 };
 
-export default function PaymentResultClient() {
+/**
+ * Gateway-return outcome page. `fixedStatus` lets the dedicated
+ * `/payment/success`, `/payment/fail` and `/payment/cancel` routes pin their
+ * outcome; without it the status comes from `?status=` (`/payment/result`,
+ * still used for pending and the mock flow). A `paid` status is never taken
+ * on trust — the booking is re-fetched and success renders only once the
+ * server reports `BOOKED` + `PAID`.
+ */
+export default function PaymentResultClient({ fixedStatus = null }) {
   const params = useSearchParams();
-  const rawStatus = params.get("status") || "failed";
+  const queryStatus = params.get("status") || "failed";
   const status =
-    rawStatus === "paid" || Object.hasOwn(COPY, rawStatus)
-      ? rawStatus
-      : "failed";
+    fixedStatus ??
+    (queryStatus === "paid" || Object.hasOwn(COPY, queryStatus)
+      ? queryStatus
+      : "failed");
   const pnr = params.get("pnr") || "";
   const phone = params.get("phone") || "";
 
@@ -203,14 +212,34 @@ export default function PaymentResultClient() {
               </div>
             </div>
 
-            {booking.payment?.transactionId && (
-              <div className="muted mt-4 text-xs">
-                Payment reference:{" "}
-                <span className="font-mono">
-                  {booking.payment.transactionId}
-                </span>
+            <div className="mt-4 rounded-xl border border-base-300 bg-base-200/40 p-4">
+              <div className="hint mb-2">Payment details</div>
+              <div className="grid gap-3 text-sm sm:grid-cols-2">
+                <div>
+                  <div className="hint">Transaction ID</div>
+                  <div className="font-mono font-semibold break-all">
+                    {booking.payment?.transactionId || "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="hint">Amount paid</div>
+                  <div className="font-bold text-primary">
+                    {money(booking.totalFare)}{" "}
+                    <span className="muted font-normal">BDT</span>
+                  </div>
+                </div>
+                <div>
+                  <div className="hint">Order (PNR)</div>
+                  <div className="font-mono font-semibold">{booking.pnr}</div>
+                </div>
+                <div>
+                  <div className="hint">Paid at</div>
+                  <div className="font-medium">
+                    {dateTimeLabel(booking.payment?.paidAt)}
+                  </div>
+                </div>
               </div>
-            )}
+            </div>
           </div>
 
           <div className="mt-6 flex flex-wrap justify-center gap-3">

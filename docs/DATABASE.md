@@ -291,6 +291,7 @@ One booking = one trip + one segment + one class + 1–4 passengers (single-clas
 | Field | Type | Notes |
 |---|---|---|
 | `bookingId` | ObjectId | ref → `bookings`, **unique** (one payment record per booking) |
+| `userId` | ObjectId\|String\|null | payer copied from the booking at creation; `null` for guest bookings |
 | `amount`, `currency` | Int / String | snapshot of what was charged |
 | `method` | String | `"bkash_test"` \| `"card_test"` (mock-sandbox) or `"sslcommerz"` (hosted checkout) — no card data is ever stored |
 | `status` | String | see §7/§9 |
@@ -307,6 +308,7 @@ One booking = one trip + one segment + one class + 1–4 passengers (single-clas
 
 ```json
 { "_id": ObjectId("675039…d01"), "bookingId": ObjectId("675028…c44"),
+  "userId": ObjectId("675030…a12"),
   "amount": 1090, "currency": "BDT", "method": "sslcommerz", "status": "PAID",
   "transactionId": "BANK-482913", "providerRef": "RTBM8X2K1A9F3C2",
   "redirectUrl": null, "lastError": null, "expiresAt": null, "idempotencyKey": null,

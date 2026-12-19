@@ -382,6 +382,8 @@ async function testGuestPhoneOwnership() {
   );
   check('guest payment settles booking → BOOKED', paid.body?.booking?.status === 'BOOKED', paid.body?.booking?.status);
   check('guest payment confirms seats', (await reservationCounts(guest._id)).confirmed === 1);
+  const guestStored = await collections.payments.findOne({ bookingId: guest._id });
+  check('guest payment stores a null userId', guestStored?.userId === null, String(guestStored?.userId));
   const poll = await api(`/bookings/${guest.pnr}/payment?phone=01799999999`);
   check(
     'guest polls payment status with phone → 200 PAID',
@@ -411,11 +413,12 @@ async function testHappyPath() {
   SECTION('1 + 7. Verified payment settles payment, booking and seats together');
   await setup();
   const trip = await makeTrip();
-  const booking = await makePendingBooking(trip, { passengers: 3 });
+  const payerId = newId();
+  const booking = await makePendingBooking(trip, { passengers: 3, userId: payerId });
 
   const res = await api(`/bookings/${booking.pnr}/pay`, {
     method: 'POST',
-    token: USER_TOKEN,
+    token: tokenFor({ userId: payerId, role: 'user', phone: PHONE }),
     body: { method: 'bkash_test' },
   });
 
@@ -434,6 +437,11 @@ async function testHappyPath() {
   check('payment amount mirrors the booking total', freshPayment.amount === 1350, String(freshPayment.amount));
   check('payment currency is BDT', freshPayment.currency === 'BDT');
   check('paidAt recorded', freshPayment.paidAt instanceof Date);
+  check(
+    'payment stores the payer userId',
+    String(freshPayment.userId) === String(payerId),
+    String(freshPayment.userId),
+  );
   check('one PAID attempt logged', freshPayment.attempts.filter((a) => a.status === 'PAID').length === 1);
 
   const counts = await reservationCounts(booking._id);

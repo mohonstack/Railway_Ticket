@@ -16,7 +16,8 @@
  *   8  gateway init failures are 200 domain outcomes (retryable, no redirect)
  *   9  expired hosted session replaced; old tran_id cannot settle
  *  10  no card data accepted or stored anywhere
- *  11  env fail-fast rules (live needs real credentials; mock stays sandbox)
+ *  11  env fail-fast rules (live needs real credentials; SSLCOMMERZ_IS_SANDBOX
+ *      alias; mock stays sandbox)
  *
  * Run: node test/sslcommerz.test.js
  */
@@ -400,8 +401,8 @@ async function testEnvProviderAndConfig() {
   check('provider accepts only the sslcommerz method', [...(provider?.methods ?? [])].join(',') === 'sslcommerz');
   check('provider does not support simulation directives', provider?.supportsSimulation === false);
   check(
-    'sandbox defaults to the shared testbox store',
-    env.sslcommerzStoreId === 'testbox' && env.sslcommerzStorePassword === 'testbox',
+    "sandbox defaults to SSLCommerz's official shared testbox store (testbox/qwerty)",
+    env.sslcommerzStoreId === 'testbox' && env.sslcommerzStorePassword === 'qwerty',
     `${env.sslcommerzStoreId}/${env.sslcommerzStorePassword ? 'set' : 'empty'}`,
   );
   check('sandbox base URL honours the test override', env.sslcommerzBaseUrl === gatewayBase, env.sslcommerzBaseUrl);
@@ -453,6 +454,58 @@ async function testEnvProviderAndConfig() {
     'mock-sandbox rejects live mode at boot',
     mockLive.status === 1 && /PAYMENT_MODE must be "sandbox"/.test(mockLive.stderr),
     `${mockLive.status} ${mockLive.stderr?.slice(0, 160)}`,
+  );
+
+  // SSLCOMMERZ_IS_SANDBOX is the SSLCommerz-style alias for PAYMENT_MODE,
+  // honoured only when PAYMENT_MODE is unset (PAYMENT_MODE wins if both set).
+  const flagOff = boot({
+    PAYMENT_PROVIDER: 'sslcommerz',
+    PAYMENT_MODE: '',
+    SSLCOMMERZ_IS_SANDBOX: 'false',
+    SSLCOMMERZ_STORE_ID: '',
+    SSLCOMMERZ_STORE_PASSWORD: '',
+  });
+  check(
+    'SSLCOMMERZ_IS_SANDBOX=false selects live mode (store creds then required)',
+    flagOff.status === 1 && /SSLCOMMERZ_STORE_ID is required when PAYMENT_MODE=live/.test(flagOff.stderr),
+    `${flagOff.status} ${flagOff.stderr?.slice(0, 160)}`,
+  );
+
+  const flagInvalid = boot({
+    PAYMENT_PROVIDER: 'sslcommerz',
+    PAYMENT_MODE: '',
+    SSLCOMMERZ_IS_SANDBOX: 'sometimes',
+  });
+  check(
+    'non-boolean SSLCOMMERZ_IS_SANDBOX fails fast',
+    flagInvalid.status === 1 && /SSLCOMMERZ_IS_SANDBOX must be "true" or "false"/.test(flagInvalid.stderr),
+    `${flagInvalid.status} ${flagInvalid.stderr?.slice(0, 160)}`,
+  );
+
+  const flagOn = boot({
+    PAYMENT_PROVIDER: 'sslcommerz',
+    PAYMENT_MODE: '',
+    SSLCOMMERZ_IS_SANDBOX: 'true',
+    SSLCOMMERZ_STORE_ID: '',
+    SSLCOMMERZ_STORE_PASSWORD: '',
+  });
+  check(
+    'SSLCOMMERZ_IS_SANDBOX=true boots sandbox with shared-store defaults',
+    flagOn.status === 0 && flagOn.stdout.includes('BOOT_OK'),
+    `${flagOn.status} ${flagOn.stderr?.slice(0, 160)}`,
+  );
+
+  const flagPrecedence = boot({
+    PAYMENT_PROVIDER: 'sslcommerz',
+    PAYMENT_MODE: 'sandbox',
+    SSLCOMMERZ_IS_SANDBOX: 'false',
+    SSLCOMMERZ_STORE_ID: '',
+    SSLCOMMERZ_STORE_PASSWORD: '',
+  });
+  check(
+    'PAYMENT_MODE wins over SSLCOMMERZ_IS_SANDBOX when both are set',
+    flagPrecedence.status === 0 && flagPrecedence.stdout.includes('BOOT_OK'),
+    `${flagPrecedence.status} ${flagPrecedence.stderr?.slice(0, 160)}`,
   );
 }
 
@@ -598,7 +651,7 @@ async function testHostedCheckoutInit() {
   check('one init request hit /gwprocess/v4/api.php', gateway.initCalls.length === 1);
   check(
     'init sends the sandbox store credentials',
-    call?.store_id === 'testbox' && call?.store_passwd === 'testbox',
+    call?.store_id === 'testbox' && call?.store_passwd === 'qwerty',
     `${call?.store_id}/${call?.store_passwd ? 'set' : 'empty'}`,
   );
   check(
@@ -700,9 +753,9 @@ async function testSuccessCallbackAndIdempotency() {
 
   check('success callback answers 303 redirect', callback.status === 303, String(callback.status));
   check(
-    'redirects to the client result page with paid + booking refs',
+    'redirects to /payment/success with paid + booking refs',
     redirect.origin === 'http://localhost:3000' &&
-      redirect.pathname === '/payment/result' &&
+      redirect.pathname === '/payment/success' &&
       redirect.status === 'paid' &&
       redirect.pnr === booking.pnr &&
       redirect.phone === PHONE,
@@ -714,7 +767,7 @@ async function testSuccessCallbackAndIdempotency() {
       gateway.validateCalls[0].method === 'GET' &&
       gateway.validateCalls[0].val_id === valId &&
       gateway.validateCalls[0].store_id === 'testbox' &&
-      gateway.validateCalls[0].store_passwd === 'testbox' &&
+      gateway.validateCalls[0].store_passwd === 'qwerty' &&
       gateway.validateCalls[0].format === 'json' &&
       gateway.validateCalls[0].v === '1',
     JSON.stringify(gateway.validateCalls[0]),
@@ -1015,9 +1068,10 @@ async function testFailCancelAndRetry() {
   const failCounts = await reservationCounts(booking._id);
 
   check(
-    'fail callback → 303 failed with booking refs',
+    'fail callback → 303 /payment/fail with booking refs',
     failCallback.status === 303 &&
       failRedirect.origin === 'http://localhost:3000' &&
+      failRedirect.pathname === '/payment/fail' &&
       failRedirect.status === 'failed' &&
       failRedirect.pnr === booking.pnr &&
       failRedirect.phone === PHONE,
@@ -1103,8 +1157,9 @@ async function testFailCancelAndRetry() {
   const cancelledPayment = await reloadPaymentByBooking(cancelBooking._id);
   const cancelCounts = await reservationCounts(cancelBooking._id);
   check(
-    'cancel callback → 303 cancelled with booking refs',
+    'cancel callback → 303 /payment/cancel with booking refs',
     cancelCallback.status === 303 &&
+      cancelRedirect.pathname === '/payment/cancel' &&
       cancelRedirect.status === 'cancelled' &&
       cancelRedirect.pnr === cancelBooking.pnr,
     cancelCallback.location,
@@ -1427,8 +1482,11 @@ async function main() {
     process.env.SSLCOMMERZ_BASE_URL = gatewayBase;
     process.env.BETTER_AUTH_URL = 'http://localhost:4000';
     process.env.CORS_ORIGIN = 'http://localhost:3000,http://127.0.0.1:3000';
-    delete process.env.SSLCOMMERZ_STORE_ID;
-    delete process.env.SSLCOMMERZ_STORE_PASSWORD;
+    // Pin to empty rather than delete: dotenv (incl. a developer's local
+    // `.env.local` sandbox credentials) never overrides pre-set keys, so the
+    // suite always exercises the testbox sandbox defaults.
+    process.env.SSLCOMMERZ_STORE_ID = '';
+    process.env.SSLCOMMERZ_STORE_PASSWORD = '';
 
     const db = await import('./helpers/db.js');
     const docs = await import('../src/utils/documents.js');

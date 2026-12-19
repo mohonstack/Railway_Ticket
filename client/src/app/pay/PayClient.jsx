@@ -90,7 +90,7 @@ export default function PayClient() {
       if (paid) {
         const phoneUsed = updated?.phone || phone || phoneParam;
         router.push(
-          `/payment/result?status=paid&pnr=${q(pnr)}${phoneUsed ? `&phone=${q(phoneUsed)}` : ""}`,
+          `/payment/success?pnr=${q(pnr)}${phoneUsed ? `&phone=${q(phoneUsed)}` : ""}`,
         );
         return;
       }
@@ -345,6 +345,30 @@ export default function PayClient() {
             : "Test mode only — transactions look like TEST-XXXXXX. Nothing is charged and no card or wallet details are stored."}
         </p>
       </form>
+
+      {/* Processing overlay: session creation + hand-off to the hosted page. */}
+      {paying && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-base-100/80 p-4 backdrop-blur-sm"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="panel panel-pad w-full max-w-sm text-center">
+            <span className="loading loading-spinner loading-lg text-primary" />
+            <h2 className="mt-3 text-lg font-semibold">
+              {isHosted
+                ? "Contacting SSLCommerz…"
+                : "Processing your payment…"}
+            </h2>
+            <p className="muted mt-2 text-sm">
+              {isHosted
+                ? "Creating a secure payment session. You will be redirected to SSLCommerz's hosted payment page — OTP, if required, is verified there."
+                : "Please wait while your test payment is confirmed."}
+            </p>
+            <p className="hint mt-3">Do not close or refresh this window.</p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -126,15 +126,26 @@ paymentsRouter.post('/webhook', (req, res, next) => {
 });
 
 /**
- * Where the browser lands after an SSLCommerz callback. The origin comes
- * from the server's own CORS allowlist (never from the request), so this can
- * never become an open redirect.
+ * Where the browser lands after an SSLCommerz callback. One page per
+ * outcome (`/payment/success`, `/payment/fail`, `/payment/cancel`); the
+ * `pending` (validator outage) and unknown states keep the generic
+ * `/payment/result` page. The origin comes from the server's own CORS
+ * allowlist (never from the request), so this can never become an open
+ * redirect. The `status` param is kept on every URL for compatibility.
  */
+const CLIENT_RESULT_PAGES = Object.freeze({
+  paid: '/payment/success',
+  failed: '/payment/fail',
+  cancelled: '/payment/cancel',
+  pending: '/payment/result',
+});
+
 function clientResultUrl({ status, booking = null }) {
+  const page = CLIENT_RESULT_PAGES[status] ?? '/payment/result';
   const params = new URLSearchParams({ status });
   if (booking?.pnr) params.set('pnr', booking.pnr);
   if (booking?.phone) params.set('phone', booking.phone);
-  return `${env.corsOrigins[0]}/payment/result?${params.toString()}`;
+  return `${env.corsOrigins[0]}${page}?${params.toString()}`;
 }
 
 /**

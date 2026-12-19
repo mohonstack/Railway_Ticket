@@ -177,7 +177,8 @@ Rules: sentence case for labels and buttons; uppercase only for tiny badges (`PE
 | `/results` | Search results | public | Result list for `?from&to&date&pax` |
 | `/book` | Passenger details | public (flow) | Selected trip/class, 1–4 passenger forms + contact; creates the booking hold |
 | `/pay` | Checkout / payment | public (flow; PNR + phone gate) | Summary, provider-adaptive payment (mock methods + simulation or SSLCommerz redirect) |
-| `/payment/result` | Payment result | public (gateway return) | Server-confirmed outcome landing for SSLCommerz callbacks (`?status&pnr&phone`) |
+| `/payment/success`, `/payment/fail`, `/payment/cancel` | Payment outcome landing | public (gateway return) | Server-confirmed outcome landing for SSLCommerz callbacks (`?pnr&phone`) — one page per outcome |
+| `/payment/result` | Payment result | public (gateway return) | Server-confirmed outcome landing for unknown/pending SSLCommerz outcomes (`?status&pnr&phone`) |
 | `/ticket` | E-ticket | PNR + phone or owner | Printable ticket + cancel/refund panel (`?pnr&phone`) |
 | `/lookup` | Find a booking | public | PNR + phone form |
 | `/dashboard` | Passenger dashboard | auth | Upcoming bookings, history, pending-payment recovery, profile |
@@ -424,7 +425,7 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 ### 4.7 Checkout / payment — `/pay?pnr=…&phone=…`
 
 **Purpose:** review the held booking and pay through the provider advertised by `GET /api/payments/config` — either the in-process **mock sandbox** or **SSLCommerz hosted checkout**.
-**Entry:** booking creation redirect or "Complete payment" / "Try payment again" links. **Exit:** mock success → `/payment/result?status=paid&pnr=…&phone=…` → View / print e-ticket; SSLCommerz → browser leaves for the hosted gateway page and returns to `/payment/result`; failure → stays with retry; expiry → recovery state.
+**Entry:** booking creation redirect or "Complete payment" / "Try payment again" links. **Exit:** mock success → `/payment/success?pnr=…&phone=…` → View / print e-ticket; SSLCommerz → browser leaves for the hosted gateway page and returns to `/payment/{success,fail,cancel}`; failure → stays with retry; expiry → recovery state.
 
 **Sections**
 
@@ -445,8 +446,8 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 |---|---|
 | Loading | "Loading booking…" placeholder; payment UI waits for `/payments/config` so the correct provider UI renders first |
 | Paying (mock) | Button spinner, controls disabled, summary unchanged |
-| Success (mock) | Navigate to `/payment/result?status=paid&pnr=…&phone=…` (server-verified success page) |
-| Hosted redirect (SSLCommerz) | `POST /bookings/:pnr/pay` returns `PENDING` + `redirectUrl`; browser assigns to the SSLCommerz hosted page; the return is handled by `/payment/result` |
+| Success (mock) | Navigate to `/payment/success?pnr=…&phone=…` (server-verified success page) |
+| Hosted redirect (SSLCommerz) | `POST /bookings/:pnr/pay` returns `PENDING` + `redirectUrl`; browser assigns to the SSLCommerz hosted page; the return is handled by `/payment/{success,fail,cancel}` |
 | Failure (domain outcome) | Inline error alert: `Payment failed: <lastError>. Your booking is still pending payment and your seats remain held — please try again.` — covers simulated decline and gateway init/validation failures; booking stays `PENDING_PAYMENT`, seats held, retry allowed |
 | Pending confirmation (validator outage) | Inline alert: *"Payment is still pending confirmation. Wait a moment and check your booking, then try again."* — payment stays `PENDING`, nothing is settled |
 | Hold expired | Full replacement state (not an alert): clock icon, *"Your hold expired and the seats were released."* + **Search again** + link to **Find a booking** (in case it later exists) |
@@ -456,9 +457,9 @@ Shown on `/booking/*` and on train-details when a journey is selected.
 
 **Responsive:** summary first, payment second (single column); sticky bottom = Pay button with total.
 
-#### 4.7.1 Payment result — `/payment/result?status=…&pnr=…&phone=…`
+#### 4.7.1 Payment outcome landing — `/payment/{success,fail,cancel}?pnr=…&phone=…` (+ `/payment/result?status=…` for unknown outcomes)
 
-**Purpose:** server-confirmed success page for all paid bookings (mock + SSLCommerz) and landing page for SSLCommerz browser callbacks (`success` / `fail` / `cancel` → `303`). It never trusts the query string alone: for `status=paid` it fetches the booking with PNR + phone and renders the success summary only when the server reports `BOOKED` with payment `PAID`.
+**Purpose:** server-confirmed outcome landing for all paid bookings (mock + SSLCommerz) and the return point for SSLCommerz browser callbacks (`success` → `/payment/success`, `fail` → `/payment/fail`, `cancel` → `/payment/cancel`, all `303` from the API; unknown or missing outcomes → `/payment/result?status=…`). The three outcome pages render the shared `PaymentResultClient` pinned to their outcome (the query string alone is never trusted): for a paid outcome it fetches the booking with PNR + phone and renders the success summary only when the server reports `BOOKED` with payment `PAID`.
 **Entry:** mock payment success or SSLCommerz callback redirect. **Exit:** e-ticket, retry payment, view booking, or lookup.
 
 | Query `status` | Hero | Body | Actions |
@@ -477,7 +478,7 @@ While verifying a `paid` result the page shows a "Confirming your payment…" sp
 ### 4.8 Booking confirmation — `/booking/[pnr]`
 
 **Purpose:** celebrate + orient; the handoff to the ticket.
-**Entry:** successful payment (via `/payment/result` → View e-ticket; also reachable later via My bookings).
+**Entry:** successful payment (via `/payment/success` → View e-ticket; also reachable later via My bookings).
 **Exit:** e-ticket, my bookings, book another.
 
 **Sections**

@@ -72,6 +72,9 @@ async function ensurePayment(booking, { method, idempotencyKey }) {
   try {
     return await insertDoc(collections.payments, {
       bookingId: booking._id,
+      // Payer identity copied from the booking (null for guest bookings —
+      // docs/DATABASE.md §3.9); kept on the payment for the audit trail.
+      userId: booking.userId ?? null,
       amount: booking.totalFare,
       currency: booking.currency || 'BDT',
       method,

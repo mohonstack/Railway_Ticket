@@ -81,7 +81,7 @@ There are **no network calls between modules** — only in-process function call
 - **Client-side form UX:** required-field hints, date `min`/`max` (today … +30 days), disabled/loading states. Client validation is advisory; **the server is always authoritative**.
 - **API client layer:** one fetch wrapper reading `NEXT_PUBLIC_API_URL`, attaches `Authorization: Bearer <token>`, normalizes the server's `{ error }` body into thrown `Error`s.
 - **Auth state:** token + user in `localStorage`; route guards (login required, `/admin/*` requires `role === "admin"`). Guards are UX only — every protected action is re-checked server-side.
-- **Booking flow UX:** search → trip/class select → passenger form (1–4) → payment (mock test methods or SSLCommerz hosted redirect, returning to `/payment/result`) → printable e-ticket (`@media print` styles).
+- **Booking flow UX:** search → trip/class select → passenger form (1–4) → payment (mock test methods or SSLCommerz hosted redirect, returning to `/payment/{success,fail,cancel}`) → printable e-ticket (`@media print` styles).
 - **Does NOT:** compute authoritative fares, decide seat availability, enforce cutoffs/refunds, hold business state, or touch the database. No business logic in Next.js route handlers — the API server owns it.
 
 ### Backend (`server/`)
@@ -169,7 +169,7 @@ stations / trains / auth → own models only
 3. **Hold expiry** — unpaid holds last **15 minutes**. Three complementary mechanisms (authority order in `DATABASE.md` §6): lazy reclamation on conflict (correctness backstop), a booking-level interval sweep (primary trigger), and a reservation-level sweep (safety net).
 4. **Pay** (`POST /bookings/:pnr/pay`) — ownership is proven by the signed-in owner/admin token or, for guests, the booking's phone in the request body (`{"method": …, "phone": "…"}`), matching the lookup/cancel rule; `GET /bookings/:pnr/payment?phone=…` follows the same rule. Provider chosen by `PAYMENT_PROVIDER` (client UI driven by `GET /payments/config`):
    - **`mock-sandbox` (sync):** simulated gateway runs **outside** any transaction. Success → one transaction sets booking `BOOKED`, payment `PAID` (transaction id `TEST-…`), all reservations `CONFIRMED`. Simulated failure → payment `FAILED` (attempt recorded), booking **stays** `PENDING_PAYMENT` (seats still held; retry allowed until TTL or cutoff).
-   - **`sslcommerz` (hosted redirect, sandbox by default):** session init returns `PENDING` + `redirectUrl` (`GatewayPageURL` validated to SSLCommerz's domain; `tran_id` stored as `payment.providerRef`, URL persisted and reused while pending). The browser pays on SSLCommerz's page and returns via `success` / `fail` / `cancel` (plus server-to-server `ipn`). `success`/`ipn` settle only after the validator API confirms status `VALID`/`VALIDATED` and matching `tran_id`, amount and currency; `fail`/`cancel`/validation failure record payment `FAILED` with booking + holds untouched (retryable once a new `tran_id` session replaces the pending attempt); a validator outage leaves the payment `PENDING`; duplicate/late callbacks never rewrite a settled payment. Browser callbacks `303` to `/payment/result`; IPN answers JSON.
+   - **`sslcommerz` (hosted redirect, sandbox by default):** session init returns `PENDING` + `redirectUrl` (`GatewayPageURL` validated to SSLCommerz's domain; `tran_id` stored as `payment.providerRef`, URL persisted and reused while pending). The browser pays on SSLCommerz's page and returns via `success` / `fail` / `cancel` (plus server-to-server `ipn`). `success`/`ipn` settle only after the validator API confirms status `VALID`/`VALIDATED` and matching `tran_id`, amount and currency; `fail`/`cancel`/validation failure record payment `FAILED` with booking + holds untouched (retryable once a new `tran_id` session replaces the pending attempt); a validator outage leaves the payment `PENDING`; duplicate/late callbacks never rewrite a settled payment. Browser callbacks `303` to the matching outcome landing page (`/payment/{success,fail,cancel}`); IPN answers JSON.
    - Gateway failures are domain outcomes, **not** HTTP errors (`200` with `payment.status: "FAILED"` or `PENDING`). Client polling uses `GET /bookings/:pnr/payment`.
 5. **Ticket** (`GET /bookings/:pnr?phone=…`) — full e-ticket: PNR, passenger seats, journey times, fare/payment status; printable.
 6. **Cancel** (`POST /bookings/:pnr/cancel`) — server computes hours-to-departure and applies refund tiers: **>48 h → 90 %, >12 h → 50 %, ≤12 h → 0 %**; in one transaction releases reservations (`RELEASED`, `active: false`), records the audited refund on booking + payment, and sets `REFUNDED` or `CANCELLED`.
@@ -236,7 +236,7 @@ sequenceDiagram
         A->>P : validator API verify(val_id, tran_id, amount, currency)
         P-->>A : VALID/VALIDATED (or invalid / outage)
         A->>S : applyResult -&gt; transaction booking BOOKED, payment PAID, reservations CONFIRMED
-        A-->>W : 303 /payment/result?status=paid|failed|cancelled|pending&amp;pnr&amp;phone
+        A-->>W : 303 /payment/{success,fail,cancel}?pnr&amp;phone (unknown outcome: /payment/result?status=…)
     end
     W->>A : POST /api/bookings/PNR/cancel
     S->>S : refund tier by hours to departure
@@ -262,7 +262,7 @@ sequenceDiagram
 | 409 | Conflict | `E11000` seats taken, duplicate email/train number, station still in use |
 | 500 | Unexpected | logged server-side with stack; client gets a generic message; aborted transactions roll back cleanly |
 
-- Unknown API routes → JSON `404`. **Payment failures are not HTTP errors** — mock declines and SSLCommerz session-init failures return `200` with `payment.status: "FAILED"` (retryable domain outcome); validator outages leave the payment `PENDING`. Browser SSLCommerz callbacks always `303` to `/payment/result` (even for invalid/unknown transactions, without leaking PNR); IPN returns JSON.
+- Unknown API routes → JSON `404`. **Payment failures are not HTTP errors** — mock declines and SSLCommerz session-init failures return `200` with `payment.status: "FAILED"` (retryable domain outcome); validator outages leave the payment `PENDING`. Browser SSLCommerz callbacks always `303` to the matching outcome landing page (`/payment/{success,fail,cancel}`) — and to `/payment/result` for unknown/invalid transactions, without leaking PNR; IPN returns JSON.
 - Server logging: `console` with context on 5xx; never log passwords, tokens, or full passenger PII.
 
 **Frontend**
